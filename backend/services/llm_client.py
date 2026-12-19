@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 _GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 _GROQ_OPENAI_BASE_URL = "https://api.groq.com/openai/v1"
 _IDE_ALIAS_TOKENS = ("hydrogen", "neon", "carbon", "argon")
-_GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
+_GEMINI_FALLBACK_MODEL = "gemini-3-flash-preview"
 
 
 SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -85,7 +85,7 @@ class LLMService:
             if openai_key.startswith("gsk_") and base.rstrip("/") == "https://api.openai.com/v1":
                 base = settings.groq_base_url.strip() or _GROQ_OPENAI_BASE_URL
                 if model == "gpt-4o-mini":
-                    model = settings.groq_model.strip() or "llama-3.3-70b-versatile"
+                    model = settings.groq_model.strip() or "openai/gpt-oss-20b"
             _add(openai_key, base, model)
 
         gemini_key = settings.gemini_api_key.strip() or settings.google_api_key.strip()
@@ -93,9 +93,9 @@ class LLMService:
             base = settings.openai_base_url.strip()
             if not base or base.rstrip("/") == "https://api.openai.com/v1":
                 base = _GEMINI_OPENAI_BASE_URL
-            raw_model = settings.gemini_model.strip() or "gemini-3.5-flash"
+            raw_model = settings.gemini_model.strip() or "gemini-3.1-flash-lite-preview"
             primary_gemini = (
-                "gemini-3.5-flash"
+                "gemini-3.1-flash-lite-preview"
                 if any(tok in raw_model.lower() for tok in _IDE_ALIAS_TOKENS)
                 else raw_model
             )
@@ -105,8 +105,8 @@ class LLMService:
         groq_key = settings.groq_api_key.strip()
         if groq_key:
             groq_base = settings.groq_base_url.strip() or _GROQ_OPENAI_BASE_URL
-            groq_primary = settings.groq_model.strip() or "llama-3.3-70b-versatile"
-            groq_secondary = settings.groq_fallback_model.strip() or "llama-3.1-8b-instant"
+            groq_primary = settings.groq_model.strip() or "openai/gpt-oss-20b"
+            groq_secondary = settings.groq_fallback_model.strip() or "qwen/qwen3.8-27b"
             _add(groq_key, groq_base, groq_primary)
             _add(groq_key, groq_base, groq_secondary)
 

@@ -66,7 +66,7 @@ async def test_complete_json_falls_back_from_gemini_to_groq_with_cooldown(
     assert result1 == {"decision": "probe", "score": 8}
     assert [c[1] for c in calls] == [
         "gemini-3.5-flash",
-        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
         "llama-3.3-70b-versatile",
     ]
     # Verify Groq JSON-mode requirement ("json" word present in messages)
@@ -118,7 +118,7 @@ async def test_stream_sentences_falls_back_across_gemini_and_groq_models(
     ]
     assert tried_models == [
         "gemini-3.5-flash",
-        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
         "llama-3.3-70b-versatile",
         "llama-3.1-8b-instant",
     ]
@@ -140,5 +140,5 @@ def test_gsk_key_in_openai_api_key_autoroutes_to_groq(
     svc = LLMService()
     candidates = svc._resolve_candidates()
     assert candidates == [
-        ("gsk_test123", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile")
+        ("gsk_test123", "https://api.groq.com/openai/v1", "openai/gpt-oss-20b")
     ]
