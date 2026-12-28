@@ -9,6 +9,7 @@ from typing import Any
 from openai import AsyncOpenAI
 
 from backend.config import settings
+from backend.telemetry import get_tracer, record_llm_call, record_llm_failover
 
 logger = logging.getLogger(__name__)
 _GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -290,6 +291,7 @@ class LLMService:
         if "json" not in system_prompt.lower() and "json" not in user_prompt.lower():
             effective_system = f"{system_prompt}\nRespond strictly with a valid JSON object."
 
+        tracer = get_tracer(__name__)
         for idx, (api_key, base_url, candidate_model) in enumerate(candidates):
             client = self._client_for(api_key, base_url)
             is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
@@ -308,46 +310,76 @@ class LLMService:
                 req_kwargs["max_tokens"] = max_tokens
             if timeout is not None:
                 req_kwargs["timeout"] = timeout
-            try:
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span(
+                "llm.complete_json",
+                attributes={"llm.model": candidate_model, "llm.operation": "complete_json"},
+            ) as span:
                 try:
-                    resp = await client.chat.completions.create(**req_kwargs)
-                except Exception as first_exc:
-                    status = getattr(first_exc, "status_code", None)
-                    msg = str(first_exc).lower()
-                    retried = False
-                    if status == 400 and ("response_format" in msg or "json" in msg) and "response_format" in req_kwargs:
-                        req_kwargs.pop("response_format", None)
-                        retried = True
-                    if status == 400 and "reasoning" in msg and "reasoning_effort" in req_kwargs:
-                        req_kwargs.pop("reasoning_effort", None)
-                        retried = True
-                    if retried:
+                    try:
                         resp = await client.chat.completions.create(**req_kwargs)
-                    else:
-                        raise
-                content = resp.choices[0].message.content or "{}"
-                return _parse_json_object(content)
-            except Exception as exc:
-                should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)
-                if isinstance(exc, json.JSONDecodeError):
-                    should_fallback = True
-                err_detail = str(exc)[:180]
-                if idx + 1 < len(candidates) and should_fallback:
+                    except Exception as first_exc:
+                        status = getattr(first_exc, "status_code", None)
+                        msg = str(first_exc).lower()
+                        retried = False
+                        if status == 400 and ("response_format" in msg or "json" in msg) and "response_format" in req_kwargs:
+                            req_kwargs.pop("response_format", None)
+                            retried = True
+                        if status == 400 and "reasoning" in msg and "reasoning_effort" in req_kwargs:
+                            req_kwargs.pop("reasoning_effort", None)
+                            retried = True
+                        if retried:
+                            resp = await client.chat.completions.create(**req_kwargs)
+                        else:
+                            raise
+                    content = resp.choices[0].message.content or "{}"
+                    parsed = _parse_json_object(content)
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    usage = getattr(resp, "usage", None)
+                    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                    span.set_attribute("llm.status", "ok")
+                    if prompt_tokens:
+                        span.set_attribute("llm.prompt_tokens", prompt_tokens)
+                    if completion_tokens:
+                        span.set_attribute("llm.completion_tokens", completion_tokens)
+                    record_llm_call(
+                        candidate_model,
+                        "complete_json",
+                        duration_ms,
+                        "ok",
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
+                    return parsed
+                except Exception as exc:
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    span.set_attribute("llm.status", "error")
+                    span.set_attribute("error.type", type(exc).__name__)
+                    span.record_exception(exc)
+                    record_llm_call(candidate_model, "complete_json", duration_ms, "error")
+                    should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)
+                    if isinstance(exc, json.JSONDecodeError):
+                        should_fallback = True
+                    err_detail = str(exc)[:180]
+                    if idx + 1 < len(candidates) and should_fallback:
+                        next_model = candidates[idx + 1][2]
+                        record_llm_failover(candidate_model, next_model, type(exc).__name__)
+                        logger.warning(
+                            "LLM model %s unavailable (%s: %s); falling back to %s",
+                            candidate_model,
+                            type(exc).__name__,
+                            err_detail,
+                            next_model,
+                        )
+                        continue
                     logger.warning(
-                        "LLM model %s unavailable (%s: %s); falling back to %s",
+                        "LLM complete_json failed on %s: %s: %s",
                         candidate_model,
                         type(exc).__name__,
                         err_detail,
-                        candidates[idx + 1][2],
                     )
-                    continue
-                logger.warning(
-                    "LLM complete_json failed on %s: %s: %s",
-                    candidate_model,
-                    type(exc).__name__,
-                    err_detail,
-                )
-                return None
+                    return None
         return None
 
     async def stream_sentences(
@@ -368,12 +400,15 @@ class LLMService:
         if not candidates:
             return
 
+        tracer = get_tracer(__name__)
         for idx, (api_key, base_url, candidate_model) in enumerate(candidates):
             client = self._client_for(api_key, base_url)
             is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
             buffer = ""
             in_think = False
             yielded_any = False
+            prompt_tokens = 0
+            completion_tokens = 0
             req_kwargs: dict[str, Any] = {
                 "model": candidate_model,
                 "messages": [{"role": "system", "content": system_prompt}, *messages],
@@ -385,6 +420,12 @@ class LLMService:
                 req_kwargs["reasoning_effort"] = "none"
             if max_tokens is not None:
                 req_kwargs["max_tokens"] = max_tokens
+            t0 = time.perf_counter()
+            span = tracer.start_span(
+                "llm.stream_sentences",
+                attributes={"llm.model": candidate_model, "llm.operation": "stream_sentences"},
+            )
+            span_ended = False
             try:
                 try:
                     stream = await client.chat.completions.create(**req_kwargs)
@@ -397,6 +438,10 @@ class LLMService:
                     else:
                         raise
                 async for chunk in stream:
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
                     delta = chunk.choices[0].delta.content if chunk.choices else None
                     if not delta:
                         continue
@@ -453,17 +498,40 @@ class LLMService:
                             tail += "."
                         yielded_any = True
                         yield tail
+                duration_ms = (time.perf_counter() - t0) * 1000.0
+                span.set_attribute("llm.status", "ok")
+                if prompt_tokens:
+                    span.set_attribute("llm.prompt_tokens", prompt_tokens)
+                if completion_tokens:
+                    span.set_attribute("llm.completion_tokens", completion_tokens)
+                record_llm_call(
+                    candidate_model,
+                    "stream_sentences",
+                    duration_ms,
+                    "ok",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
                 return
             except Exception as exc:
+                duration_ms = (time.perf_counter() - t0) * 1000.0
+                span.set_attribute("llm.status", "error")
+                span.set_attribute("error.type", type(exc).__name__)
+                span.record_exception(exc)
+                record_llm_call(candidate_model, "stream_sentences", duration_ms, "error")
                 should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)
                 if not yielded_any and idx + 1 < len(candidates) and should_fallback:
+                    next_model = candidates[idx + 1][2]
+                    record_llm_failover(candidate_model, next_model, type(exc).__name__)
                     logger.warning(
                         "LLM stream model %s unavailable (%s: %s); falling back to %s",
                         candidate_model,
                         type(exc).__name__,
                         str(exc)[:180],
-                        candidates[idx + 1][2],
+                        next_model,
                     )
+                    span.end()
+                    span_ended = True
                     continue
                 logger.warning(
                     "LLM stream failed on %s: %s: %s",
@@ -472,6 +540,9 @@ class LLMService:
                     str(exc)[:180],
                 )
                 raise
+            finally:
+                if not span_ended:
+                    span.end()
 
 
 llm_service = LLMService()

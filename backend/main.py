@@ -22,18 +22,16 @@ from backend.services.llm_client import llm_service
 from backend.services.report_generator import generate_assessment_report
 from backend.services.resume_analyzer import ResumeValidationError, analyze_resume_and_jd, extract_text_from_upload
 from backend.store import store
+from backend.telemetry import (
+    configure_logging,
+    reset_request_id,
+    set_request_id,
+    setup_telemetry,
+)
 from backend.voice_gateway_client.client import agent, gateway_proxy, gateway_status
 
 
-def _configure_logging() -> None:
-    level = getattr(logging, settings.log_level.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s level=%(levelname)s logger=%(name)s msg=%(message)s",
-    )
-
-
-_configure_logging()
+configure_logging(settings.log_level, settings.log_format)
 logger = logging.getLogger("backend.api")
 
 
@@ -63,6 +61,7 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(title="Interview Studio API", version="1.0.0", lifespan=lifespan)
+setup_telemetry(app, settings)
 
 _cors_origins = settings.cors_origins_list
 app.add_middleware(
@@ -108,34 +107,38 @@ async def https_enforcement_middleware(request: Request, call_next):
 async def request_logging_middleware(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
     request.state.request_id = request_id
+    req_token = set_request_id(request_id)
     start = time.perf_counter()
     try:
-        response = await call_next(request)
-    except Exception:
+        try:
+            response = await call_next(request)
+        except Exception:
+            duration_ms = (time.perf_counter() - start) * 1000.0
+            logger.exception(
+                "request_id=%s method=%s path=%s status=500 duration_ms=%.1f",
+                request_id,
+                request.method,
+                request.url.path,
+                duration_ms,
+            )
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Internal server error", "request_id": request_id},
+                headers={"X-Request-ID": request_id},
+            )
         duration_ms = (time.perf_counter() - start) * 1000.0
-        logger.exception(
-            "request_id=%s method=%s path=%s status=500 duration_ms=%.1f",
+        response.headers["X-Request-ID"] = request_id
+        logger.info(
+            "request_id=%s method=%s path=%s status=%d duration_ms=%.1f",
             request_id,
             request.method,
             request.url.path,
+            response.status_code,
             duration_ms,
         )
-        return JSONResponse(
-            status_code=500,
-            content={"detail": "Internal server error", "request_id": request_id},
-            headers={"X-Request-ID": request_id},
-        )
-    duration_ms = (time.perf_counter() - start) * 1000.0
-    response.headers["X-Request-ID"] = request_id
-    logger.info(
-        "request_id=%s method=%s path=%s status=%d duration_ms=%.1f",
-        request_id,
-        request.method,
-        request.url.path,
-        response.status_code,
-        duration_ms,
-    )
-    return response
+        return response
+    finally:
+        reset_request_id(req_token)
 
 
 @app.exception_handler(Exception)

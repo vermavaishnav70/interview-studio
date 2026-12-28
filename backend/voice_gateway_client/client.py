@@ -22,6 +22,7 @@ from backend.services.interview_orchestrator import (
 )
 from backend.services.report_generator import generate_assessment_report
 from backend.store import store
+from backend.telemetry import record_voice_error
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,7 @@ class VoiceGatewayAgent:
         try:
             await connection.send(json.dumps(self._frame(kind, session_id, **payload)))
         except Exception as exc:
+            record_voice_error("send_error")
             logger.warning("Failed to send Voice Gateway frame type=%s session_id=%s: %s", kind, session_id, exc)
 
     async def run_forever(self) -> None:
@@ -185,6 +187,7 @@ class VoiceGatewayAgent:
                     if first.get("type") == "agent.rejected":
                         code = str(first.get("code", ""))
                         self.last_error = str(first.get("message", code))
+                        record_voice_error(code or "agent_rejected")
                         logger.error("Voice Gateway rejected agent code=%s message=%s", code, self.last_error)
                         if code in fatal:
                             return
@@ -214,6 +217,7 @@ class VoiceGatewayAgent:
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            record_voice_error("event_handle_error")
                             logger.exception(
                                 "Unhandled error processing Voice Gateway event type=%s: %s",
                                 event.get("type"),
@@ -224,6 +228,7 @@ class VoiceGatewayAgent:
             except Exception as exc:
                 self.last_error = str(exc)
                 close_code = getattr(getattr(exc, "rcvd", None), "code", None)
+                record_voice_error(f"ws_close_{close_code}" if close_code is not None else "connection_error")
                 logger.warning(
                     "Voice Gateway connection closed/failed close_code=%s error=%s",
                     close_code,
@@ -446,6 +451,7 @@ class VoiceGatewayAgent:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            record_voice_error("agent_turn_error")
             logger.exception("Error processing final transcript interview=%s turn_id=%s", session.id, turn_id)
             await self.send("error", gateway_id, code="agent_turn_error", message=str(exc)[:300], retryable=True, turn_id=turn_id)
         finally:
