@@ -378,3 +378,92 @@ def test_verify_supabase_token_jwks_rs256(monkeypatch) -> None:
     assert user.user_id == "jwks-user-1"
     assert user.email == "jwks@example.com"
     assert user.is_admin is True
+
+
+@pytest.mark.asyncio
+async def test_voice_gateway_resolve_session_multitenancy_and_db_fallback(
+    isolated_env, monkeypatch
+) -> None:
+    from backend.models import CandidateProfile, InterviewSession
+    from backend.services.interview_orchestrator import build_default_rounds
+    from backend.voice_gateway_client.client import VoiceGatewayAgent
+
+    await store.init()
+    profile_a = CandidateProfile(
+        id="prof-tenant-a",
+        user_id="user-a",
+        candidate_name="Alice Tenant",
+        target_role="Backend Engineer",
+    )
+    await store.save_profile(profile_a, user_id="user-a")
+
+    gw_agent = VoiceGatewayAgent()
+
+    # 1. With auth_enabled=True and no interview_id/profile_id, do NOT leak user-a's profile
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    resolved = await gw_agent._resolve_session({"session_id": "gw-no-leak", "agent_config": {}})
+    assert resolved is None
+
+    # 2. Even with auth_enabled=False, an explicit nonexistent profile_id/interview_id must not fall back
+    monkeypatch.setattr(settings, "auth_enabled", False)
+    assert (
+        await gw_agent._resolve_session(
+            {"session_id": "gw-missing-prof", "agent_config": {"profile_id": "prof-missing"}}
+        )
+        is None
+    )
+    assert (
+        await gw_agent._resolve_session(
+            {"session_id": "gw-missing-int", "agent_config": {"interview_id": "int-missing"}}
+        )
+        is None
+    )
+
+    # 3. With auth_enabled=True and explicit profile_id, DB-backed lookup works after cache eviction
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    store._profiles.clear()
+    store._profile_owners.clear()
+    session_from_profile = await gw_agent._resolve_session(
+        {"session_id": "gw-prof-a", "agent_config": {"profile_id": profile_a.id}}
+    )
+    assert session_from_profile is not None
+    assert session_from_profile.profile_id == profile_a.id
+    assert session_from_profile.user_id == "user-a"
+
+    # 4. Gateway session lookup works from DB after cache eviction
+    store._sessions.clear()
+    store._session_owners.clear()
+    store._gateway_map.clear()
+    reloaded_by_gw = await gw_agent._resolve_session(
+        {"session_id": "gw-prof-a", "agent_config": {}}
+    )
+    assert reloaded_by_gw is not None
+    assert reloaded_by_gw.id == session_from_profile.id
+    assert reloaded_by_gw.user_id == "user-a"
+
+    # 5. Interview session lookup by interview_id works from DB after cache eviction
+    existing_session = InterviewSession(
+        id="int-db-lookup-a",
+        user_id="user-a",
+        profile_id=profile_a.id,
+        profile=profile_a,
+        rounds=build_default_rounds(profile_a),
+    )
+    await store.save_session(existing_session, user_id="user-a")
+    store._sessions.clear()
+    store._session_owners.clear()
+    reloaded_by_id = await gw_agent._resolve_session(
+        {"session_id": "gw-int-a", "agent_config": {"interview_id": existing_session.id}}
+    )
+    assert reloaded_by_id is not None
+    assert reloaded_by_id.id == existing_session.id
+    assert reloaded_by_id.user_id == "user-a"
+
+    # 6. Legacy single-tenant fallback still works when auth_enabled=False and no IDs provided
+    monkeypatch.setattr(settings, "auth_enabled", False)
+    fallback_session = await gw_agent._resolve_session(
+        {"session_id": "gw-legacy-fallback", "agent_config": {}}
+    )
+    assert fallback_session is not None
+    assert fallback_session.profile_id == profile_a.id
+    assert fallback_session.user_id == profile_a.user_id

@@ -253,19 +253,30 @@ class VoiceGatewayAgent:
         if not gateway_id:
             logger.warning("Ignoring session.started frame missing session_id")
             return None
-        session = store.get_by_gateway_session(gateway_id)
+        session = await store.aget_by_gateway_session(gateway_id)
         config = event.get("agent_config") if isinstance(event.get("agent_config"), dict) else {}
-        interview_id = config.get("interview_id")
+        interview_id = str(config.get("interview_id") or "").strip()
+        profile_id = str(config.get("profile_id") or "").strip()
         if session is None and interview_id:
-            session = store.get_session(str(interview_id))
+            session = await store.aget_session(interview_id)
         if session is None:
-            profile = store.get_profile(str(config.get("profile_id", "")))
-            profile = profile or (store.list_profiles()[0] if store.list_profiles() else None)
+            profile = await store.aget_profile(profile_id) if profile_id else None
+            if (
+                profile is None
+                and not settings.auth_enabled
+                and not interview_id
+                and not profile_id
+            ):
+                profiles = store.list_profiles()
+                profile = profiles[0] if profiles else None
             if profile is None:
                 return None
             from backend.models import InterviewSession
             session = InterviewSession(
-                id=f"int-{uuid.uuid4().hex[:10]}", profile_id=profile.id, profile=profile,
+                id=f"int-{uuid.uuid4().hex[:10]}",
+                user_id=profile.user_id,
+                profile_id=profile.id,
+                profile=profile,
                 rounds=build_default_rounds(profile),
             )
             opening = build_opening_question(session)
@@ -303,7 +314,7 @@ class VoiceGatewayAgent:
             return
         if not gateway_id:
             return
-        session = store.get_by_gateway_session(gateway_id)
+        session = await store.aget_by_gateway_session(gateway_id)
         if not session:
             return
         if kind == "transcript.partial":
