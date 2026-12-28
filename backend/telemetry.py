@@ -180,8 +180,12 @@ def setup_telemetry(app: FastAPI, settings: Any) -> None:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
         base = endpoint.rstrip("/")
-        traces_endpoint = base if base.endswith("/v1/traces") else f"{base}/v1/traces"
-        metrics_endpoint = base if base.endswith("/v1/metrics") else f"{base}/v1/metrics"
+        for suffix in ("/v1/traces", "/v1/metrics"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        traces_endpoint = f"{base}/v1/traces"
+        metrics_endpoint = f"{base}/v1/metrics"
         trace_exporter_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
         metric_exporter_kwargs: dict[str, Any] = (
             {"headers": metrics_headers} if metrics_headers else {}

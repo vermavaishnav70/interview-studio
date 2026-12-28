@@ -94,7 +94,8 @@ cp .env.example .env
 docker compose up --build
 ```
 - `postgres` (`postgres:16-alpine`) and `redis` (`redis:7-alpine`) start with health checks before `backend` (`Dockerfile.backend`), which runs `alembic upgrade head` and `uvicorn` as non-root `appuser`.
-- `frontend` (`frontend/Dockerfile` + `frontend/nginx.conf`) builds with `VITE_API_URL=""` by default and serves the SPA on `http://localhost:8080`, reverse-proxying `/api/` (REST and WebSockets) to `backend:8000` with security headers.
+- `frontend` (`frontend/Dockerfile` + `frontend/nginx.conf`) builds with `VITE_API_URL=""` by default and serves the SPA on `http://127.0.0.1:8080` (both `backend` and `frontend` bind to `127.0.0.1` by default), reverse-proxying `/api/` (REST and WebSockets) to `backend:8000` with security headers.
+- Compose does **not** bundle a Voice Gateway service. For **text-only** container deployments, set `VOICE_GATEWAY_ENABLED=false` in `.env`. To connect containers to a Voice Gateway running on the host or another service, set `VOICE_GATEWAY_HTTP_URL` and `VOICE_GATEWAY_WS_URL` to a container-reachable address (for example `http://host.docker.internal:7860` and `ws://host.docker.internal:7860/ws/agent` on macOS/Windows, or a shared Docker network hostname) and ensure the gateway binds to an interface reachable from the container (not `127.0.0.1` only). Remote non-loopback gateways must use `https://` and `wss://`.
 
 ### 6. Continuous Integration
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes to `main` and on pull requests:

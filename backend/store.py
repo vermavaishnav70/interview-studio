@@ -5,10 +5,11 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections import OrderedDict
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, AsyncIterator, Generic, TypeVar
 
 from fastapi import WebSocket
 from sqlalchemy import select, text
@@ -155,6 +156,8 @@ class SessionEventBus:
         self._pubsub: Any | None = None
         self._listener_task: asyncio.Task[None] | None = None
         self._redis_active = False
+        self._seen_event_ids: OrderedDict[str, None] = OrderedDict()
+        self._max_seen_events = 2048
 
     async def start(self) -> None:
         """Start Redis Pub/Sub listener when redis_url (or an injected client) is configured."""
@@ -270,6 +273,17 @@ class SessionEventBus:
                     self._subscribers.pop(interview_id, None)
 
     async def _deliver_local(self, interview_id: str, payload: dict[str, Any]) -> None:
+        event_id = payload.get("_event_id")
+        if isinstance(event_id, str):
+            if event_id in self._seen_event_ids:
+                return
+            self._seen_event_ids[event_id] = None
+            while len(self._seen_event_ids) > self._max_seen_events:
+                self._seen_event_ids.popitem(last=False)
+            deliver_payload = {k: v for k, v in payload.items() if k != "_event_id"}
+        else:
+            deliver_payload = payload
+
         async with self._lock:
             targets = list(self._subscribers.get(interview_id, set())) + list(
                 self._global_subscribers
@@ -277,7 +291,7 @@ class SessionEventBus:
         stale: list[WebSocket] = []
         for ws in targets:
             try:
-                await ws.send_json(payload)
+                await ws.send_json(deliver_payload)
             except Exception:
                 stale.append(ws)
         if stale:
@@ -291,11 +305,13 @@ class SessionEventBus:
                     self._subscribers.pop(interview_id, None)
 
     async def publish(self, interview_id: str, payload: dict[str, Any]) -> None:
+        envelope = dict(payload)
+        envelope.setdefault("_event_id", uuid.uuid4().hex)
         if self._redis is not None and self._redis_active:
             try:
                 await self._redis.publish(
                     f"{self.CHANNEL_PREFIX}{interview_id}",
-                    json.dumps(payload),
+                    json.dumps(envelope),
                 )
                 return
             except Exception as exc:
@@ -304,7 +320,7 @@ class SessionEventBus:
                     interview_id,
                     exc,
                 )
-        await self._deliver_local(interview_id, payload)
+        await self._deliver_local(interview_id, envelope)
 
     async def close_all(self, code: int = 1001, reason: str = "Server shutting down") -> None:
         await self._cleanup_redis()
@@ -353,9 +369,7 @@ class InterviewStore:
         self._gateway_map: BoundedTTLCache[str, str] = BoundedTTLCache(
             max_entries=max_entries, ttl_seconds=ttl_seconds
         )
-        self._session_locks: BoundedTTLCache[str, asyncio.Lock] = BoundedTTLCache(
-            max_entries=max_entries, ttl_seconds=ttl_seconds
-        )
+        self._active_session_locks: dict[str, list[Any]] = {}
         self._profile_owners: BoundedTTLCache[str, str] = BoundedTTLCache(
             max_entries=max_entries, ttl_seconds=ttl_seconds
         )
@@ -373,7 +387,7 @@ class InterviewStore:
             return normalize_async_database_url(self.database_url)
         if self._explicit_db_path or self.db_path != settings.database_path:
             return f"sqlite+aiosqlite:///{self.db_path}"
-        if settings.database_url.strip():
+        if settings.database_url.strip() or settings.postgres_host.strip():
             return settings.effective_database_url
         return f"sqlite+aiosqlite:///{self.db_path}"
 
@@ -403,12 +417,21 @@ class InterviewStore:
         self._active_url = target_url
         return self._engine
 
-    def get_session_lock(self, interview_id: str) -> asyncio.Lock:
-        lock = self._session_locks.get(interview_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._session_locks[interview_id] = lock
-        return lock
+    @asynccontextmanager
+    async def get_session_lock(self, interview_id: str) -> AsyncIterator[asyncio.Lock]:
+        entry = self._active_session_locks.get(interview_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._active_session_locks[interview_id] = entry
+        lock: asyncio.Lock = entry[0]
+        entry[1] += 1
+        try:
+            async with lock:
+                yield lock
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._active_session_locks.get(interview_id) is entry:
+                self._active_session_locks.pop(interview_id, None)
 
     async def check_db_health(self) -> tuple[bool, str | None]:
         try:
@@ -595,6 +618,28 @@ class InterviewStore:
             ]
         return sorted(profiles, key=lambda p: p.created_at, reverse=True)
 
+    async def alist_profiles(self, user_id: str | None = None) -> list[CandidateProfile]:
+        await self._ensure_engine()
+        assert self._session_factory is not None
+        stmt = select(ProfileRow).order_by(ProfileRow.created_at.desc())
+        if user_id is not None:
+            stmt = stmt.where(ProfileRow.user_id == user_id)
+        async with self._session_factory() as db:
+            rows = (await db.execute(stmt)).scalars().all()
+        results: list[CandidateProfile] = []
+        for row in rows:
+            try:
+                profile = CandidateProfile.model_validate_json(row.payload)
+            except Exception as exc:
+                logger.warning("Corrupted profile row id=%s: %s", row.id, exc)
+                continue
+            owner_id = row.user_id or profile.user_id or "dev-local"
+            profile.user_id = owner_id
+            self._profiles[profile.id] = profile
+            self._profile_owners[profile.id] = owner_id
+            results.append(profile)
+        return results
+
     async def save_session(
         self, session: InterviewSession, user_id: str | None = None
     ) -> InterviewSession:
@@ -624,14 +669,21 @@ class InterviewStore:
         return self._sessions.get(interview_id)
 
     async def aget_session(self, interview_id: str) -> InterviewSession | None:
-        cached = self._sessions.get(interview_id)
-        if cached is not None:
-            return cached
         await self._ensure_engine()
         assert self._session_factory is not None
+        cached = self._sessions.get(interview_id)
         async with self._session_factory() as db:
+            if cached is not None:
+                db_updated_at = (
+                    await db.execute(
+                        select(InterviewRow.updated_at).where(InterviewRow.id == interview_id)
+                    )
+                ).scalar_one_or_none()
+                if db_updated_at == cached.updated_at:
+                    return cached
             row = await db.get(InterviewRow, interview_id)
             if row is None:
+                self._sessions.pop(interview_id, None)
                 return None
             try:
                 session = InterviewSession.model_validate_json(row.payload)
@@ -688,13 +740,14 @@ class InterviewStore:
     async def bind_gateway_session(
         self, interview_id: str, gateway_session_id: str
     ) -> InterviewSession | None:
-        session = await self.aget_session(interview_id)
-        if not session:
-            return None
-        session.gateway_session_id = gateway_session_id
-        self._gateway_map[gateway_session_id] = interview_id
-        await self.save_session(session)
-        return session
+        async with self.get_session_lock(interview_id):
+            session = await self.aget_session(interview_id)
+            if not session:
+                return None
+            session.gateway_session_id = gateway_session_id
+            self._gateway_map[gateway_session_id] = interview_id
+            await self.save_session(session)
+            return session
 
     def list_sessions(self, user_id: str | None = None) -> list[InterviewSession]:
         sessions = self._sessions.values()
@@ -705,6 +758,30 @@ class InterviewStore:
                 if (self._session_owners.get(s.id) or s.user_id or "dev-local") == user_id
             ]
         return sorted(sessions, key=lambda s: s.updated_at, reverse=True)
+
+    async def alist_sessions(self, user_id: str | None = None) -> list[InterviewSession]:
+        await self._ensure_engine()
+        assert self._session_factory is not None
+        stmt = select(InterviewRow).order_by(InterviewRow.updated_at.desc())
+        if user_id is not None:
+            stmt = stmt.where(InterviewRow.user_id == user_id)
+        async with self._session_factory() as db:
+            rows = (await db.execute(stmt)).scalars().all()
+        results: list[InterviewSession] = []
+        for row in rows:
+            try:
+                session = InterviewSession.model_validate_json(row.payload)
+            except Exception as exc:
+                logger.warning("Corrupted interview row id=%s: %s", row.id, exc)
+                continue
+            owner_id = row.user_id or session.user_id or "dev-local"
+            session.user_id = owner_id
+            self._sessions[session.id] = session
+            self._session_owners[session.id] = owner_id
+            if session.gateway_session_id:
+                self._gateway_map[session.gateway_session_id] = session.id
+            results.append(session)
+        return results
 
 
 store = InterviewStore()

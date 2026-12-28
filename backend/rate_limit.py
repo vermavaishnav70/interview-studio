@@ -75,6 +75,32 @@ class SlidingWindowRateLimiter:
             remaining = max(0, limit - len(bucket))
             return True, remaining, 0
 
+    _REDIS_SLIDING_WINDOW_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local cutoff = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local window = tonumber(ARGV[4])
+local member = ARGV[5]
+local ttl = tonumber(ARGV[6])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local retry_after = math.max(1, math.ceil(window))
+  if #oldest >= 2 then
+    retry_after = math.max(1, math.ceil((tonumber(oldest[2]) + window) - now))
+  end
+  return {0, 0, retry_after}
+end
+
+redis.call('ZADD', key, now, member)
+redis.call('EXPIRE', key, ttl)
+local remaining = math.max(0, limit - count - 1)
+return {1, remaining, 0}
+"""
+
     async def _check_redis(
         self,
         key: str,
@@ -85,29 +111,21 @@ class SlidingWindowRateLimiter:
         redis_key = f"ratelimit:{key}"
         now = time.time()
         cutoff = now - window_seconds
-
-        pipe = client.pipeline(transaction=True)
-        pipe.zremrangebyscore(redis_key, "-inf", cutoff)
-        pipe.zcard(redis_key)
-        pipe.zrange(redis_key, 0, 0, withscores=True)
-        _, count, oldest = await pipe.execute()
-
-        count_int = int(count)
-        if count_int >= limit:
-            retry_after = max(1, int(math.ceil(window_seconds)))
-            if oldest:
-                oldest_score = float(oldest[0][1])
-                retry_after = max(1, int(math.ceil((oldest_score + window_seconds) - now)))
-            return False, 0, retry_after
-
         member = f"{now:.6f}:{uuid.uuid4().hex[:8]}"
-        pipe2 = client.pipeline(transaction=True)
-        pipe2.zadd(redis_key, {member: now})
-        pipe2.expire(redis_key, max(1, int(math.ceil(window_seconds)) + 1))
-        await pipe2.execute()
+        ttl = max(1, int(math.ceil(window_seconds)) + 1)
 
-        remaining = max(0, limit - count_int - 1)
-        return True, remaining, 0
+        allowed, remaining, retry_after = await client.eval(
+            self._REDIS_SLIDING_WINDOW_LUA,
+            1,
+            redis_key,
+            str(now),
+            str(cutoff),
+            str(limit),
+            str(window_seconds),
+            member,
+            str(ttl),
+        )
+        return bool(int(allowed)), int(remaining), int(retry_after)
 
     async def check_rate_limit(
         self,

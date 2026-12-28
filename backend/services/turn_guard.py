@@ -138,13 +138,12 @@ _REPEAT_CLARIFY_RE = re.compile(
 )
 
 _CONCEPT_CLARIFY_RE = re.compile(
-    r"\b("
+    r"(?:\b("
     r"(?:can|could)\s+you\s+clarify|"
     r"what\s+do\s+you\s+mean(?:\s+by)?|"
     r"(?:i'?m\s+)?(?:not\s+able\s+to|don'?t|didn'?t)\s+understand|"
-    r"kya\s+matlab|"
-    r"what\s+(?:is|are)\s+(?:a\s+|an\s+|the\s+)?[a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*){0,3}[?.!]?$"
-    r")",
+    r"kya\s+matlab"
+    r")|^what\s+(?:is|are)\s+(?:a\s+|an\s+|the\s+)?[a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*){0,3}[?.!]?$)",
     re.I,
 )
 

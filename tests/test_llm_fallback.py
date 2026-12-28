@@ -335,3 +335,117 @@ async def test_gemini_sets_reasoning_effort_none_and_retries_if_rejected(
     assert "reasoning_effort" not in seen_kwargs[1]
     assert "max_tokens" not in seen_kwargs[0]
 
+
+@pytest.mark.asyncio
+async def test_stream_sentences_inline_think_preserves_prefix_without_splitting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "qwen/qwen3.8-27b")
+
+    svc = LLMService()
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            return _stream_chunks(["Use <think>x</think>Redis."])
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+    )
+
+    sentences = [
+        s async for s in svc.stream_sentences("You are Marcus.", [{"role": "user", "content": "Hi"}])
+    ]
+    assert sentences == ["Use Redis."]
+
+
+@pytest.mark.asyncio
+async def test_stream_sentences_filters_code_fence_split_across_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "qwen/qwen3.8-27b")
+
+    svc = LLMService()
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            return _stream_chunks(
+                [
+                    "``",
+                    "`python\nprint('hello')\n",
+                    "x = 1\n``",
+                    "`\nHow does your cache handle eviction?",
+                ]
+            )
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+    )
+
+    sentences = [
+        s async for s in svc.stream_sentences("You are Marcus.", [{"role": "user", "content": "Hi"}])
+    ]
+    assert sentences == ["How does your cache handle eviction?"]
+
+
+@pytest.mark.asyncio
+async def test_stream_sentences_records_usage_from_final_empty_choices_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.services.llm_client as llm_mod
+
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "qwen/qwen3.8-27b")
+
+    svc = LLMService()
+    recorded: list[dict[str, Any]] = []
+    seen_kwargs: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(
+        llm_mod,
+        "record_llm_call",
+        lambda model, op, dur, status, prompt_tokens=0, completion_tokens=0: recorded.append(
+            {"model": model, "op": op, "status": status, "prompt": prompt_tokens, "completion": completion_tokens}
+        ),
+    )
+
+    async def _stream_with_usage() -> Any:
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello world."))],
+            usage=None,
+        )
+        yield SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=42, completion_tokens=17),
+        )
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            seen_kwargs.append(dict(kwargs))
+            return _stream_with_usage()
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+    )
+
+    sentences = [
+        s async for s in svc.stream_sentences("You are Marcus.", [{"role": "user", "content": "Hi"}])
+    ]
+    assert sentences == ["Hello world."]
+    assert seen_kwargs[0].get("stream_options") == {"include_usage": True}
+    assert recorded and recorded[0]["prompt"] == 42 and recorded[0]["completion"] == 17
+
+

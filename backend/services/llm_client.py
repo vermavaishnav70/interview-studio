@@ -407,7 +407,9 @@ class LLMService:
             client = self._client_for(api_key, base_url)
             is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
             buffer = ""
+            visible_prefix = ""
             in_think = False
+            in_code_fence = False
             yielded_any = False
             prompt_tokens = 0
             completion_tokens = 0
@@ -416,6 +418,7 @@ class LLMService:
                 "messages": [{"role": "system", "content": system_prompt}, *messages],
                 "temperature": temperature,
                 "stream": True,
+                "stream_options": {"include_usage": True},
                 "timeout": timeout if timeout is not None else 10.0,
             }
             if is_gemini:
@@ -434,8 +437,14 @@ class LLMService:
                 except Exception as first_exc:
                     status = getattr(first_exc, "status_code", None)
                     msg = str(first_exc).lower()
+                    retried = False
                     if status == 400 and "reasoning" in msg and "reasoning_effort" in req_kwargs:
                         req_kwargs.pop("reasoning_effort", None)
+                        retried = True
+                    if status == 400 and "stream_options" in msg and "stream_options" in req_kwargs:
+                        req_kwargs.pop("stream_options", None)
+                        retried = True
+                    if retried:
                         stream = await client.chat.completions.create(**req_kwargs)
                     else:
                         raise
@@ -449,34 +458,72 @@ class LLMService:
                         continue
                     buffer += delta
 
-                    # Suppress <think>...</think> blocks before sentence splitting
+                    # Suppress <think>...</think> and ```...``` code-fence blocks before sentence splitting,
+                    # retaining any unfinished visible prefix so inline blocks don't invent sentence boundaries.
                     while True:
                         if in_think:
                             end_tag = re.search(r"</think>", buffer, flags=re.I)
                             if not end_tag:
                                 buffer = buffer[-16:]
                                 break
-                            buffer = buffer[end_tag.end() :]
+                            buffer = visible_prefix + buffer[end_tag.end() :]
+                            visible_prefix = ""
                             in_think = False
                             continue
+                        if in_code_fence:
+                            fence_end = buffer.find("```")
+                            if fence_end == -1:
+                                buffer = buffer[-2:]
+                                break
+                            buffer = visible_prefix + buffer[fence_end + 3 :]
+                            visible_prefix = ""
+                            in_code_fence = False
+                            continue
+
                         start_tag = re.search(r"<think>", buffer, flags=re.I)
-                        if start_tag:
-                            # Keep any text before <think> and enter think mode
-                            before = buffer[: start_tag.start()]
+                        fence_start = buffer.find("```")
+                        think_pos = start_tag.start() if start_tag else -1
+                        if think_pos != -1 and (fence_start == -1 or think_pos < fence_start):
+                            visible_prefix += buffer[:think_pos]
                             buffer = buffer[start_tag.end() :]
                             in_think = True
-                            if before.strip():
-                                for s in split_into_sentences(before):
+                            while True:
+                                bnd = _find_sentence_boundary(visible_prefix)
+                                if bnd is None:
+                                    break
+                                e_idx, n_start = bnd
+                                s = clean_for_tts(visible_prefix[:e_idx])
+                                visible_prefix = visible_prefix[n_start:]
+                                if s:
+                                    if s[-1] not in ".!?":
+                                        s += "."
+                                    yielded_any = True
+                                    yield s
+                            continue
+                        if fence_start != -1:
+                            visible_prefix += buffer[:fence_start]
+                            buffer = buffer[fence_start + 3 :]
+                            in_code_fence = True
+                            while True:
+                                bnd = _find_sentence_boundary(visible_prefix)
+                                if bnd is None:
+                                    break
+                                e_idx, n_start = bnd
+                                s = clean_for_tts(visible_prefix[:e_idx])
+                                visible_prefix = visible_prefix[n_start:]
+                                if s:
+                                    if s[-1] not in ".!?":
+                                        s += "."
                                     yielded_any = True
                                     yield s
                             continue
                         break
 
-                    if in_think:
+                    if in_think or in_code_fence:
                         continue
 
-                    # Avoid flushing while a partial "<think" tag might be arriving at the tail
-                    if "<" in buffer[-8:] and ">" not in buffer[-8:]:
+                    # Avoid flushing while a partial "<think" tag or "```" fence might be arriving at the tail
+                    if ("<" in buffer[-8:] and ">" not in buffer[-8:]) or buffer.endswith(("`", "``")):
                         continue
 
                     while True:
@@ -493,13 +540,13 @@ class LLMService:
                             yielded_any = True
                             yield sentence
 
-                if not in_think:
-                    tail = clean_for_tts(buffer)
-                    if tail:
-                        if tail[-1] not in ".!?":
-                            tail += "."
-                        yielded_any = True
-                        yield tail
+                tail_source = visible_prefix if (in_think or in_code_fence) else (visible_prefix + buffer)
+                tail = clean_for_tts(tail_source)
+                if tail:
+                    if tail[-1] not in ".!?":
+                        tail += "."
+                    yielded_any = True
+                    yield tail
                 duration_ms = (time.perf_counter() - t0) * 1000.0
                 span.set_attribute("llm.status", "ok")
                 if prompt_tokens:

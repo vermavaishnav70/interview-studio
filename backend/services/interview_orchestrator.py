@@ -1305,6 +1305,26 @@ async def stream_interviewer_response(
         return
 
     # --- 7. Valid Answer: Hybrid Technical Evaluator & Evidence-Driven Next Move ---
+    # Record the candidate turn with deterministic scores BEFORE awaiting optional LLM
+    # evaluation so a barge-in / newer-transcript cancellation never drops the answer.
+    det_quick, det_metrics, det_rubric, _det_breakdown = _score_candidate_turn(
+        active_round.round_type, cleaned_text, session.profile, current_question
+    )
+    candidate_turn = InterviewTurn(
+        turn_id=turn_id or f"turn-{uuid.uuid4().hex[:10]}",
+        speaker="candidate",
+        round_type=active_round.round_type,
+        interviewer_name=active_round.interviewer_name,
+        text=cleaned_text,
+        delivery_metrics=det_metrics,
+        quick_eval=det_quick,
+        turn_intent="valid_answer",
+        invalid_answer=(det_rubric == 0),
+        rubric_score=det_rubric,
+        rubric_breakdown=_det_breakdown,
+    )
+    session.turns.append(candidate_turn)
+
     eval_result = await _evaluate_candidate_turn(
         active_round.round_type, cleaned_text, session.profile, current_question
     )
@@ -1313,24 +1333,14 @@ async def stream_interviewer_response(
     rubric_score = eval_result.rubric_score
     rubric_breakdown = eval_result.rubric_breakdown
 
-    session.turns.append(
-        InterviewTurn(
-            turn_id=turn_id or f"turn-{uuid.uuid4().hex[:10]}",
-            speaker="candidate",
-            round_type=active_round.round_type,
-            interviewer_name=active_round.interviewer_name,
-            text=cleaned_text,
-            delivery_metrics=delivery_metrics,
-            quick_eval=quick_eval,
-            turn_intent="valid_answer",
-            invalid_answer=(rubric_score == 0),
-            rubric_score=rubric_score,
-            rubric_breakdown=rubric_breakdown,
-            technical_accuracy=eval_result.technical_accuracy,  # type: ignore[arg-type]
-            evaluation_summary=eval_result.evaluation_summary,
-            probe_angle=eval_result.probe_angle,
-        )
-    )
+    candidate_turn.delivery_metrics = delivery_metrics
+    candidate_turn.quick_eval = quick_eval
+    candidate_turn.invalid_answer = rubric_score == 0
+    candidate_turn.rubric_score = rubric_score
+    candidate_turn.rubric_breakdown = rubric_breakdown
+    candidate_turn.technical_accuracy = eval_result.technical_accuracy  # type: ignore[assignment]
+    candidate_turn.evaluation_summary = eval_result.evaluation_summary
+    candidate_turn.probe_angle = eval_result.probe_angle
 
     decision = _decide_next_interviewer_move(
         session=session,
@@ -1342,6 +1352,7 @@ async def stream_interviewer_response(
     session.covered_topics.append(decision.topic_tag)
 
     emitted_sentences: list[str] = []
+    stream_failed = False
 
     if llm_service.is_configured:
         recent_history = [
@@ -1362,6 +1373,7 @@ async def stream_interviewer_response(
                 emitted_sentences.append(sentence)
                 yield sentence
         except Exception as exc:
+            stream_failed = True
             logger.warning(
                 "LLM interviewer response stream failed (%s: %s); falling back to adaptive template",
                 type(exc).__name__,
@@ -1376,6 +1388,21 @@ async def stream_interviewer_response(
             mentioned_terms=delivery_metrics.technical_terms_used,
         )
         for sentence in split_into_sentences(reply_text):
+            emitted_sentences.append(sentence)
+            yield sentence
+    elif (
+        stream_failed
+        and not decision.complete_interview
+        and "?" not in " ".join(emitted_sentences)
+    ):
+        fallback_reply = _fallback_adaptive_reply(
+            session,
+            decision,
+            rubric_score,
+            mentioned_terms=delivery_metrics.technical_terms_used,
+        )
+        fallback_q = _strip_question_wrapper(fallback_reply) or fallback_reply
+        for sentence in split_into_sentences(fallback_q):
             emitted_sentences.append(sentence)
             yield sentence
 

@@ -20,42 +20,100 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        "profiles",
-        sa.Column("id", sa.String(), nullable=False),
-        sa.Column(
-            "user_id",
-            sa.String(),
-            nullable=False,
-            server_default="dev-local",
-        ),
-        sa.Column("payload", sa.Text(), nullable=False),
-        sa.Column("created_at", sa.String(), nullable=False),
-        sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index("ix_profiles_user_id", "profiles", ["user_id"], unique=False)
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    existing_tables = set(inspector.get_table_names())
 
-    op.create_table(
-        "interviews",
-        sa.Column("id", sa.String(), nullable=False),
-        sa.Column(
-            "user_id",
-            sa.String(),
-            nullable=False,
-            server_default="dev-local",
-        ),
-        sa.Column("gateway_session_id", sa.String(), nullable=True),
-        sa.Column("payload", sa.Text(), nullable=False),
-        sa.Column("updated_at", sa.String(), nullable=False),
-        sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index("ix_interviews_user_id", "interviews", ["user_id"], unique=False)
-    op.create_index(
-        "ix_interviews_gateway_session_id",
-        "interviews",
-        ["gateway_session_id"],
-        unique=False,
-    )
+    if "profiles" not in existing_tables:
+        op.create_table(
+            "profiles",
+            sa.Column("id", sa.String(), nullable=False),
+            sa.Column(
+                "user_id",
+                sa.String(),
+                nullable=False,
+                server_default="dev-local",
+            ),
+            sa.Column("payload", sa.Text(), nullable=False),
+            sa.Column("created_at", sa.String(), nullable=False),
+            sa.PrimaryKeyConstraint("id"),
+        )
+        op.create_index("ix_profiles_user_id", "profiles", ["user_id"], unique=False)
+    else:
+        profile_cols = {c["name"] for c in inspector.get_columns("profiles")}
+        missing = {"id", "payload", "created_at"} - profile_cols
+        if missing:
+            raise RuntimeError(
+                f"Existing 'profiles' table is missing required columns: {sorted(missing)}"
+            )
+        if "user_id" not in profile_cols:
+            op.add_column(
+                "profiles",
+                sa.Column(
+                    "user_id",
+                    sa.String(),
+                    nullable=False,
+                    server_default="dev-local",
+                ),
+            )
+        profile_indexes = {idx["name"] for idx in inspector.get_indexes("profiles")}
+        if "ix_profiles_user_id" not in profile_indexes:
+            op.create_index("ix_profiles_user_id", "profiles", ["user_id"], unique=False)
+
+    if "interviews" not in existing_tables:
+        op.create_table(
+            "interviews",
+            sa.Column("id", sa.String(), nullable=False),
+            sa.Column(
+                "user_id",
+                sa.String(),
+                nullable=False,
+                server_default="dev-local",
+            ),
+            sa.Column("gateway_session_id", sa.String(), nullable=True),
+            sa.Column("payload", sa.Text(), nullable=False),
+            sa.Column("updated_at", sa.String(), nullable=False),
+            sa.PrimaryKeyConstraint("id"),
+        )
+        op.create_index("ix_interviews_user_id", "interviews", ["user_id"], unique=False)
+        op.create_index(
+            "ix_interviews_gateway_session_id",
+            "interviews",
+            ["gateway_session_id"],
+            unique=False,
+        )
+    else:
+        interview_cols = {c["name"] for c in inspector.get_columns("interviews")}
+        missing = {"id", "payload", "updated_at"} - interview_cols
+        if missing:
+            raise RuntimeError(
+                f"Existing 'interviews' table is missing required columns: {sorted(missing)}"
+            )
+        if "user_id" not in interview_cols:
+            op.add_column(
+                "interviews",
+                sa.Column(
+                    "user_id",
+                    sa.String(),
+                    nullable=False,
+                    server_default="dev-local",
+                ),
+            )
+        if "gateway_session_id" not in interview_cols:
+            op.add_column(
+                "interviews",
+                sa.Column("gateway_session_id", sa.String(), nullable=True),
+            )
+        interview_indexes = {idx["name"] for idx in inspector.get_indexes("interviews")}
+        if "ix_interviews_user_id" not in interview_indexes:
+            op.create_index("ix_interviews_user_id", "interviews", ["user_id"], unique=False)
+        if "ix_interviews_gateway_session_id" not in interview_indexes:
+            op.create_index(
+                "ix_interviews_gateway_session_id",
+                "interviews",
+                ["gateway_session_id"],
+                unique=False,
+            )
 
 
 def downgrade() -> None:

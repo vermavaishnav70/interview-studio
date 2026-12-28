@@ -174,6 +174,13 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null)
   const remoteAudioRef = useRef<HTMLAudioElement>(null)
   const completedRef = useRef(false)
+  const prevAuthUserIdRef = useRef<string | null>(null)
+  const pendingTurnIdRef = useRef<string | null>(null)
+  const activeInterviewIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    activeInterviewIdRef.current = interview?.id ?? null
+  }, [interview?.id])
 
   const refreshVoiceStatus = useCallback(async () => {
     try {
@@ -207,6 +214,29 @@ export default function App() {
     setVoiceMessage('Voice session ended')
   }, [])
 
+  const clearUserWorkspaceState = useCallback(() => {
+    void stopVoice()
+    localStorage.removeItem('interview-session-id')
+    localStorage.removeItem('interview-resume')
+    localStorage.removeItem('interview-jd')
+    completedRef.current = false
+    pendingTurnIdRef.current = null
+    activeInterviewIdRef.current = null
+    setInterview(null)
+    setProfile(null)
+    setResumeText('')
+    setFile(null)
+    setJd('')
+    if (fileRef.current) fileRef.current.value = ''
+    setAnswer('')
+    setPendingAnswer('')
+    setAssistantLive('')
+    setPartial('')
+    setError('')
+    setAuthPassword('')
+    setView('setup')
+  }, [stopVoice])
+
   // Sync Supabase auth session when configured
   useEffect(() => {
     if (!supabase) {
@@ -219,6 +249,8 @@ export default function App() {
       .getSession()
       .then(({ data }) => {
         if (!active) return
+        const nextUserId = data.session?.user?.id ?? null
+        prevAuthUserIdRef.current = nextUserId
         authAccessToken = data.session?.access_token ?? null
         setAuthSession(data.session ?? null)
         setAuthReady(true)
@@ -229,6 +261,12 @@ export default function App() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      const nextUserId = nextSession?.user?.id ?? null
+      const prevUserId = prevAuthUserIdRef.current
+      if (!nextSession || (prevUserId && nextUserId !== prevUserId)) {
+        clearUserWorkspaceState()
+      }
+      prevAuthUserIdRef.current = nextUserId
       authAccessToken = nextSession?.access_token ?? null
       setAuthSession(nextSession ?? null)
       setAuthReady(true)
@@ -237,7 +275,7 @@ export default function App() {
       active = false
       subscription.unsubscribe()
     }
-  }, [])
+  }, [clearUserWorkspaceState])
 
   // Poll voice status on mount and every 15s when tab is visible
   useEffect(() => {
@@ -340,21 +378,47 @@ export default function App() {
       })
     }
 
-    const connect = () => {
+    const connect = async () => {
       if (closed) return
       const wsOrigin = API
         ? API.replace(/^http/, 'ws')
         : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`
       const wsBase = `${wsOrigin}/api/interviews/${interviewId}/events`
-      const wsUrl = authAccessToken ? `${wsBase}?token=${encodeURIComponent(authAccessToken)}` : wsBase
+      let wsUrl = wsBase
+      if (authAccessToken) {
+        try {
+          const { ticket } = await api<{ ticket: string }>('/api/auth/ws-ticket', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ interview_id: interviewId }),
+          })
+          if (closed) return
+          wsUrl = `${wsBase}?ticket=${encodeURIComponent(ticket)}`
+        } catch (err) {
+          if (closed) return
+          const msg = err instanceof Error ? err.message : ''
+          if (/^(401|403|404)\b/.test(msg)) {
+            setWsState('disconnected')
+            return
+          }
+          setWsState('reconnecting')
+          reconnectTimer = window.setTimeout(() => {
+            reconnectDelay = Math.min(15000, reconnectDelay * 2)
+            void connect()
+          }, reconnectDelay)
+          return
+        }
+      }
       const socket = new WebSocket(wsUrl)
       ws = socket
 
+      let opened = false
       socket.onopen = () => {
         if (closed) {
           socket.close()
           return
         }
+        opened = true
         const wasReconnecting = hasConnectedOnce
         hasConnectedOnce = true
         reconnectDelay = 1000
@@ -442,15 +506,35 @@ export default function App() {
           pingTimer = undefined
         }
         if (closed) return
-        if (event.code === 4401 || event.code === 4404) {
+        if (event.code === 4401 || event.code === 4403 || event.code === 4404 || event.code === 4429) {
           setWsState('disconnected')
           return
         }
-        setWsState('reconnecting')
-        reconnectTimer = window.setTimeout(() => {
-          reconnectDelay = Math.min(15000, reconnectDelay * 2)
-          connect()
-        }, reconnectDelay)
+        const scheduleReconnect = () => {
+          if (closed) return
+          setWsState('reconnecting')
+          reconnectTimer = window.setTimeout(() => {
+            reconnectDelay = Math.min(15000, reconnectDelay * 2)
+            connect()
+          }, reconnectDelay)
+        }
+        // Browsers surface pre-accept HTTP 401/403/404 handshake rejections as close code 1006.
+        if (!opened && event.code === 1006) {
+          const probeHeaders = new Headers()
+          if (authAccessToken) probeHeaders.set('Authorization', `Bearer ${authAccessToken}`)
+          fetch(`${API}/api/interviews/${interviewId}`, { headers: probeHeaders })
+            .then((res) => {
+              if (closed) return
+              if (res.status === 401 || res.status === 403 || res.status === 404) {
+                setWsState('disconnected')
+                return
+              }
+              scheduleReconnect()
+            })
+            .catch(() => scheduleReconnect())
+          return
+        }
+        scheduleReconnect()
       }
 
       socket.onerror = () => {
@@ -492,6 +576,8 @@ export default function App() {
   }
 
   async function resetInterview() {
+    activeInterviewIdRef.current = null
+    pendingTurnIdRef.current = null
     await stopVoice()
     localStorage.removeItem('interview-session-id')
     completedRef.current = false
@@ -568,17 +654,26 @@ export default function App() {
 
   async function sendAnswer() {
     if (!interview || !answer.trim() || sending || busy) return
+    const requestInterviewId = interview.id
     const text = answer.trim()
     setAnswer('')
     setPendingAnswer(text)
     setSending(true)
+    const clientTurnId =
+      pendingTurnIdRef.current ||
+      (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `turn-${crypto.randomUUID().slice(0, 12)}`
+        : `turn-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`)
+    pendingTurnIdRef.current = clientTurnId
     setError('')
     try {
-      const result = await api<any>(`/api/interviews/${interview.id}/turn`, {
+      const result = await api<any>(`/api/interviews/${requestInterviewId}/turn`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, client_turn_id: clientTurnId }),
       })
+      if (activeInterviewIdRef.current !== requestInterviewId) return
+      pendingTurnIdRef.current = null
       setPendingAnswer('')
       setInterview(result.session)
       if (result.session.status === 'completed') {
@@ -586,12 +681,35 @@ export default function App() {
         stopVoice().finally(() => setView('report'))
       }
     } catch (e) {
-      // Restore the candidate's draft so nothing is lost on transient errors
-      setAnswer(text)
-      setPendingAnswer('')
-      setError(e instanceof Error ? e.message : 'Could not send response')
+      if (activeInterviewIdRef.current !== requestInterviewId) return
+      // Reconcile with server before restoring draft so an acknowledged turn is not duplicated
+      let acknowledged = false
+      try {
+        const latest = await api<Interview>(`/api/interviews/${requestInterviewId}`)
+        if (activeInterviewIdRef.current !== requestInterviewId) return
+        if (latest.turns.some((t) => t.speaker === 'candidate' && t.turn_id === clientTurnId)) {
+          acknowledged = true
+          pendingTurnIdRef.current = null
+          setPendingAnswer('')
+          setInterview(latest)
+          if (latest.status === 'completed') {
+            localStorage.removeItem('interview-session-id')
+            stopVoice().finally(() => setView('report'))
+          }
+        }
+      } catch {
+        // Reconciliation failed; restore draft while keeping clientTurnId for safe retry
+      }
+      if (activeInterviewIdRef.current !== requestInterviewId) return
+      if (!acknowledged) {
+        setAnswer(text)
+        setPendingAnswer('')
+        setError(e instanceof Error ? e.message : 'Could not send response')
+      }
     } finally {
-      setSending(false)
+      if (activeInterviewIdRef.current === requestInterviewId || activeInterviewIdRef.current === null) {
+        setSending(false)
+      }
     }
   }
 
@@ -745,12 +863,14 @@ export default function App() {
           password: authPassword,
         })
         if (signInError) throw signInError
+        setAuthPassword('')
       } else {
         const { data, error: signUpError } = await supabase.auth.signUp({
           email: authEmail.trim(),
           password: authPassword,
         })
         if (signUpError) throw signUpError
+        setAuthPassword('')
         if (!data.session) {
           setAuthNotice('Check your email for a confirmation link to finish creating your account.')
         }
@@ -781,19 +901,18 @@ export default function App() {
 
   async function handleSignOut() {
     await stopVoice()
-    localStorage.removeItem('interview-session-id')
-    completedRef.current = false
-    setInterview(null)
-    setProfile(null)
-    setAnswer('')
-    setPendingAnswer('')
-    setAssistantLive('')
-    setPartial('')
-    setError('')
-    setView('setup')
     if (supabase) {
-      await supabase.auth.signOut()
+      const { error: signOutError } = await supabase.auth.signOut()
+      if (signOutError) {
+        const { error: localErr } = await supabase.auth.signOut({ scope: 'local' })
+        if (localErr) {
+          setError(signOutError.message || 'Sign out failed. Please try again.')
+          return
+        }
+      }
     }
+    clearUserWorkspaceState()
+    prevAuthUserIdRef.current = null
     authAccessToken = null
     setAuthSession(null)
   }

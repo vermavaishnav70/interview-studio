@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -34,6 +35,11 @@ class Settings(BaseSettings):
 
     # Database & Redis
     database_url: str = ""
+    postgres_host: str = ""
+    postgres_port: int = 5432
+    postgres_user: str = ""
+    postgres_password: str = ""
+    postgres_db: str = ""
     redis_url: str = ""
     cache_max_entries: int = 500
     cache_ttl_seconds: int = 900
@@ -44,6 +50,7 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = 60
     ws_max_connections_per_user: int = 5
     ws_max_connections_global: int = 500
+    trusted_proxy_hosts: str = "127.0.0.1,::1,testclient"
 
     # OpenTelemetry
     otel_enabled: bool = False
@@ -64,6 +71,16 @@ class Settings(BaseSettings):
     @property
     def effective_database_url(self) -> str:
         url = self.database_url.strip()
+        if not url and self.postgres_host.strip():
+            built = URL.create(
+                drivername="postgresql+asyncpg",
+                username=self.postgres_user or None,
+                password=self.postgres_password or None,
+                host=self.postgres_host.strip(),
+                port=self.postgres_port,
+                database=self.postgres_db or None,
+            )
+            return built.render_as_string(hide_password=False)
         if not url:
             return f"sqlite+aiosqlite:///{self.database_path}"
         if url.startswith("postgres://"):
@@ -91,7 +108,7 @@ class Settings(BaseSettings):
             errors.append(
                 "SUPABASE_JWT_SECRET or SUPABASE_URL must be set when AUTH_ENABLED=true in production"
             )
-        if not self.database_url.strip() or self.effective_database_url.startswith("sqlite"):
+        if self.effective_database_url.startswith("sqlite"):
             errors.append(
                 "DATABASE_URL must be configured for a non-SQLite database in production"
             )

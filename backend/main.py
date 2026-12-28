@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -13,7 +15,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend.auth import AuthenticatedUser, authenticate_websocket, get_current_user, require_admin
+from backend.auth import (
+    AuthenticatedUser,
+    authenticate_websocket,
+    get_current_user,
+    issue_ws_ticket,
+    require_admin,
+)
 from backend.config import settings
 from backend.models import CandidateProfile, InterviewSession, RoleLevel
 from backend.rate_limit import enforce_llm_rate_limit, rate_limiter, ws_limiter
@@ -75,12 +83,35 @@ app.add_middleware(
 _HTTPS_EXEMPT_PATHS = {"/api/health", "/api/ready"}
 
 
-def _effective_scheme(headers: Any, url_scheme: str) -> str:
-    forwarded_proto = (headers.get("x-forwarded-proto") or "").strip()
-    if forwarded_proto:
-        first = forwarded_proto.split(",")[0].strip().lower()
-        if first:
-            return first
+def _is_trusted_proxy(client_host: str | None) -> bool:
+    raw = (getattr(settings, "trusted_proxy_hosts", "") or "").strip()
+    if not raw or not client_host:
+        return False
+    host = client_host.strip().lower()
+    entries = [e.strip().lower() for e in raw.split(",") if e.strip()]
+    if "*" in entries or host in entries:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    for entry in entries:
+        if "/" in entry:
+            try:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _effective_scheme(headers: Any, url_scheme: str, client_host: str | None = None) -> str:
+    if _is_trusted_proxy(client_host):
+        forwarded_proto = (headers.get("x-forwarded-proto") or "").strip()
+        if forwarded_proto:
+            first = forwarded_proto.split(",")[0].strip().lower()
+            if first:
+                return first
     return (url_scheme or "").lower()
 
 
@@ -91,7 +122,8 @@ def _should_enforce_https() -> bool:
 @app.middleware("http")
 async def https_enforcement_middleware(request: Request, call_next):
     if _should_enforce_https():
-        scheme = _effective_scheme(request.headers, request.url.scheme)
+        client_host = request.client.host if request.client else None
+        scheme = _effective_scheme(request.headers, request.url.scheme, client_host)
         if request.url.path not in _HTTPS_EXEMPT_PATHS and scheme != "https":
             https_url = str(request.url.replace(scheme="https"))
             return RedirectResponse(url=https_url, status_code=307)
@@ -184,6 +216,7 @@ class CreateSession(BaseModel):
 
 class CandidateAnswer(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
+    client_turn_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("text")
     @classmethod
@@ -191,6 +224,24 @@ class CandidateAnswer(BaseModel):
         if not v.strip():
             raise ValueError("Answer text cannot be empty")
         return v
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    return (hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+
+
+def _ensure_secure_gateway_url(url: str, *, allow_ws: bool = False) -> str:
+    parsed = urlparse(url)
+    allowed_secure = {"wss"} if allow_ws else {"https"}
+    allowed_insecure = {"ws"} if allow_ws else {"http"}
+    if parsed.scheme in allowed_secure:
+        return url
+    if parsed.scheme in allowed_insecure and _is_loopback_host(parsed.hostname):
+        return url
+    expected = "wss://" if allow_ws else "https://"
+    raise ValueError(
+        f"Remote Voice Gateway URL must use {expected} (insecure scheme is allowed only for loopback hosts)"
+    )
 
 
 class VoiceConfig(BaseModel):
@@ -207,7 +258,7 @@ class VoiceConfig(BaseModel):
         cleaned = v.strip().rstrip("/")
         if not cleaned.startswith(("http://", "https://")):
             raise ValueError("http_url must start with http:// or https://")
-        return cleaned
+        return _ensure_secure_gateway_url(cleaned, allow_ws=False)
 
     @field_validator("ws_url")
     @classmethod
@@ -217,7 +268,7 @@ class VoiceConfig(BaseModel):
         cleaned = v.strip()
         if not cleaned.startswith(("ws://", "wss://")):
             raise ValueError("ws_url must start with ws:// or wss://")
-        return cleaned
+        return _ensure_secure_gateway_url(cleaned, allow_ws=True)
 
 
 class CreateVoiceSession(BaseModel):
@@ -262,6 +313,15 @@ async def auth_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[s
     }
 
 
+@app.post("/api/auth/ws-ticket")
+async def create_ws_ticket(
+    body: CreateVoiceSession,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, str]:
+    await _owned_session(body.interview_id, user)
+    return {"ticket": issue_ws_ticket(user, body.interview_id)}
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     db_ok, db_error = await store.check_db_health()
@@ -294,7 +354,7 @@ async def readiness() -> JSONResponse:
 
 @app.get("/api/profiles")
 async def list_profiles(user: AuthenticatedUser = Depends(get_current_user)) -> list[dict[str, Any]]:
-    profiles = store.list_profiles(user_id=None if user.is_admin else user.user_id)
+    profiles = await store.alist_profiles(user_id=None if user.is_admin else user.user_id)
     return [p.model_dump(mode="json") for p in profiles]
 
 
@@ -381,7 +441,7 @@ async def create_interview(
 
 @app.get("/api/interviews")
 async def list_interviews(user: AuthenticatedUser = Depends(get_current_user)) -> list[dict[str, Any]]:
-    sessions = store.list_sessions(user_id=None if user.is_admin else user.user_id)
+    sessions = await store.alist_sessions(user_id=None if user.is_admin else user.user_id)
     return [s.model_dump(mode="json", exclude={"profile"}) for s in sessions]
 
 
@@ -399,12 +459,23 @@ async def candidate_turn(
     body: CandidateAnswer,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    session = await _owned_session(interview_id, user)
     async with store.get_session_lock(interview_id):
+        session = await _owned_session(interview_id, user)
+        if body.client_turn_id:
+            for idx, existing in enumerate(session.turns):
+                if existing.speaker == "candidate" and existing.turn_id == body.client_turn_id:
+                    recorded = session.turns[idx : idx + 2]
+                    return {
+                        "type": "turn.completed",
+                        "turns": [t.model_dump(mode="json") for t in recorded],
+                        "session": session.model_dump(mode="json"),
+                    }
         if session.status == "completed":
             raise HTTPException(409, "This interview is complete")
         before = len(session.turns)
-        async for _ in stream_interviewer_response(session, body.text.strip()):
+        async for _ in stream_interviewer_response(
+            session, body.text.strip(), turn_id=body.client_turn_id
+        ):
             pass
         await store.save_session(session, user_id=session.user_id)
         new_turns = session.turns[before:]
@@ -423,8 +494,8 @@ async def get_report(
     force: bool = Query(default=False),
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    session = await _owned_session(interview_id, user)
     async with store.get_session_lock(interview_id):
+        session = await _owned_session(interview_id, user)
         if not session.turns:
             raise HTTPException(409, "Complete at least one interview turn first")
         if not force and session.status == "completed" and session.report is not None:
@@ -437,12 +508,13 @@ async def get_report(
 @app.websocket("/api/interviews/{interview_id}/events")
 async def interview_events(websocket: WebSocket, interview_id: str) -> None:
     if _should_enforce_https():
-        ws_scheme = _effective_scheme(websocket.headers, websocket.url.scheme)
+        ws_host = websocket.client.host if websocket.client else None
+        ws_scheme = _effective_scheme(websocket.headers, websocket.url.scheme, ws_host)
         if ws_scheme not in {"https", "wss"}:
             await websocket.close(code=4403)
             return
     try:
-        user = await authenticate_websocket(websocket)
+        user = await authenticate_websocket(websocket, interview_id=interview_id)
     except HTTPException:
         await websocket.close(code=4401)
         return
@@ -496,6 +568,10 @@ async def provision_voice_key(
     _admin: AuthenticatedUser = Depends(require_admin),
 ) -> dict[str, Any]:
     try:
+        _ensure_secure_gateway_url(settings.voice_gateway_http_url, allow_ws=False)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.post(
                 f"{settings.voice_gateway_http_url.rstrip('/')}/api/admin/keys",
@@ -520,6 +596,10 @@ async def create_voice_session(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     session = await _owned_session(body.interview_id, user)
+    try:
+        _ensure_secure_gateway_url(settings.voice_gateway_http_url, allow_ws=False)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     try:
         response = await gateway_proxy(
             "POST",

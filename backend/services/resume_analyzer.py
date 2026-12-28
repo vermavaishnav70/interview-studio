@@ -256,24 +256,34 @@ def extract_text_from_upload(filename: str, content: bytes) -> str:
             doc = Document(io.BytesIO(content))
         except Exception as exc:
             raise ValueError(f"Invalid or corrupted DOCX file: {exc}") from exc
-        chunks: list[str] = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
-        # Many resumes use 2-column or grid tables for skills/experience/header
-        for table in doc.tables:
-            for row in table.rows:
-                seen_cells: set[int] = set()
-                row_parts: list[str] = []
-                for cell in row.cells:
-                    cell_id = id(cell._tc)
-                    if cell_id in seen_cells:
-                        continue
-                    seen_cells.add(cell_id)
-                    cell_text = "\n".join(
-                        p.text.strip() for p in cell.paragraphs if p.text and p.text.strip()
-                    )
-                    if cell_text:
-                        row_parts.append(cell_text)
-                if row_parts:
-                    chunks.append("\n".join(row_parts))
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+
+        chunks: list[str] = []
+        # Traverse paragraphs and tables in document order so project/experience
+        # accomplishments inside tables stay anchored to their headings.
+        for child in doc.element.body.iterchildren():
+            if child.tag.endswith("}p"):
+                p = Paragraph(child, doc)
+                if p.text and p.text.strip():
+                    chunks.append(p.text.strip())
+            elif child.tag.endswith("}tbl"):
+                table = Table(child, doc)
+                for row in table.rows:
+                    seen_cells: set[int] = set()
+                    row_parts: list[str] = []
+                    for cell in row.cells:
+                        cell_id = id(cell._tc)
+                        if cell_id in seen_cells:
+                            continue
+                        seen_cells.add(cell_id)
+                        cell_text = "\n".join(
+                            p.text.strip() for p in cell.paragraphs if p.text and p.text.strip()
+                        )
+                        if cell_text:
+                            row_parts.append(cell_text)
+                    if row_parts:
+                        chunks.append("\n".join(row_parts))
         return _normalize_resume_text("\n".join(chunks)).strip()
     try:
         decoded = content.decode("utf-8-sig")
@@ -324,7 +334,11 @@ def _extract_name_and_years(resume_text: str) -> tuple[str, float]:
 
     years = 0.0
     yr_match = re.search(
-        r"(\d+(?:\.\d+)?)\+?\s*(?:years?\s+(?:of\s+)?experience|yrs?\s+(?:of\s+)?experience|yrs?\b)",
+        r"(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[\w\s/-]{0,25})?experience\b",
+        resume_text,
+        re.I,
+    ) or re.search(
+        r"(\d+(?:\.\d+)?)\+?\s*yrs?\b",
         resume_text,
         re.I,
     )
@@ -572,7 +586,17 @@ async def analyze_resume_and_jd(
             except ResumeValidationError:
                 raise
             except Exception as exc:
-                logger.warning("LLM resume profile validation failed; falling back to local parser: %s", exc)
+                invalid_fields: list[str] = []
+                errors_fn = getattr(exc, "errors", None)
+                if callable(errors_fn):
+                    for err in errors_fn():
+                        if isinstance(err, dict) and err.get("loc"):
+                            invalid_fields.append(".".join(str(p) for p in err["loc"]))
+                logger.warning(
+                    "LLM resume profile validation failed (%s, fields=%s); falling back to local parser",
+                    type(exc).__name__,
+                    invalid_fields or ["unknown"],
+                )
 
     # Deterministic, strict local extraction (no fabricated jobs or projects)
     candidate_name, years = _extract_name_and_years(resume_text)
@@ -636,7 +660,7 @@ async def analyze_resume_and_jd(
     level_label = role_level.capitalize()
     role_title = (
         target_role
-        if target_role.lower().startswith(role_level.lower())
+        if re.match(rf"^{re.escape(role_level)}(?:$|[\s/-])", target_role, re.I)
         else f"{level_label} {target_role}"
     )
     if work_experience and years > 0:

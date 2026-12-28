@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
+import time
 from functools import lru_cache
 from typing import Any
 
@@ -154,9 +156,53 @@ async def require_admin(
     return user
 
 
-async def authenticate_websocket(websocket: WebSocket) -> AuthenticatedUser:
+_ws_tickets: dict[str, tuple[AuthenticatedUser, str, float]] = {}
+_MAX_WS_TICKETS = 4096
+
+
+def issue_ws_ticket(
+    user: AuthenticatedUser,
+    interview_id: str,
+    ttl_seconds: float = 30.0,
+) -> str:
+    now = time.monotonic()
+    expired = [k for k, (_, _, exp) in _ws_tickets.items() if exp <= now]
+    for k in expired:
+        _ws_tickets.pop(k, None)
+    if len(_ws_tickets) >= _MAX_WS_TICKETS:
+        _ws_tickets.pop(next(iter(_ws_tickets)), None)
+    ticket = secrets.token_urlsafe(24)
+    _ws_tickets[ticket] = (user, interview_id, now + ttl_seconds)
+    return ticket
+
+
+def consume_ws_ticket(ticket: str, interview_id: str) -> AuthenticatedUser | None:
+    entry = _ws_tickets.pop(ticket, None)
+    if entry is None:
+        return None
+    user, bound_interview_id, expires_at = entry
+    if time.monotonic() > expires_at or bound_interview_id != interview_id:
+        return None
+    return user
+
+
+async def authenticate_websocket(
+    websocket: WebSocket,
+    interview_id: str | None = None,
+) -> AuthenticatedUser:
     if not settings.auth_enabled:
         return DEV_LOCAL_USER
+
+    ticket = (websocket.query_params.get("ticket") or "").strip()
+    if ticket and interview_id:
+        user = consume_ws_ticket(ticket, interview_id)
+        if user is not None:
+            return user
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired WebSocket ticket",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     token = (websocket.query_params.get("token") or "").strip()
     if not token:

@@ -132,17 +132,26 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
     conf_score = int(round(mean(conf_scores)))
 
     # Slight adjustment for frequent interruptions (only when score > 0)
-    if session.interruption_count >= 3 and conf_score > 0:
-        conf_score = max(0, conf_score - 5)
+    interruption_penalty = 5 if (session.interruption_count >= 3 and conf_score > 0) else 0
+    if interruption_penalty:
+        conf_score = max(0, conf_score - interruption_penalty)
 
-    overall_score = int(
-        round(
-            tech_score * 0.30
-            + comm_score * 0.25
-            + prob_score * 0.25
-            + conf_score * 0.20
+    turn_overall_scores: list[float] = []
+    for t in candidate_turns:
+        if not t.quick_eval:
+            continue
+        t_conf = max(0, t.quick_eval["confidence"] - interruption_penalty)
+        t_overall = (
+            t.quick_eval["technical"] * 0.30
+            + t.quick_eval["communication"] * 0.25
+            + t.quick_eval["problem_solving"] * 0.25
+            + t_conf * 0.20
         )
-    )
+        if t.technical_accuracy == "inaccurate" and t.rubric_score is not None:
+            t_overall = min(t_overall, float(t.rubric_score * 20))
+        turn_overall_scores.append(t_overall)
+
+    overall_score = int(round(mean(turn_overall_scores))) if turn_overall_scores else 0
 
     # Prevent a 1-turn incomplete interview from earning a high score or Strong Hire/Hire verdict
     limited_evidence_cap = len(valid_turns) == 1
@@ -278,6 +287,8 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         dm = a_turn.delivery_metrics
         qe = a_turn.quick_eval or {}
         q_score = int(round(mean(qe.values()))) if qe else 0
+        if a_turn.technical_accuracy == "inaccurate" and a_turn.rubric_score is not None:
+            q_score = min(q_score, a_turn.rubric_score * 20)
         worked_parts: list[str] = []
         improve_parts: list[str] = []
 

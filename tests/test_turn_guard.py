@@ -617,10 +617,11 @@ async def test_voice_gateway_sends_session_ended_before_slow_report(tmp_path, mo
     import backend.voice_gateway_client.client as client_mod
 
     report_started = asyncio.Event()
+    release_report = asyncio.Event()
 
     async def _slow_report(sess):
         report_started.set()
-        await asyncio.sleep(0.2)
+        await release_report.wait()
         return await generate_assessment_report(sess)
 
     monkeypatch.setattr(client_mod, "generate_assessment_report", _slow_report)
@@ -630,18 +631,22 @@ async def test_voice_gateway_sends_session_ended_before_slow_report(tmp_path, mo
     gw_agent._connection = fake_ws
 
     await gw_agent._process_final(session, gateway_id, "turn-fast-end", "end the interview")
-    # session.ended must already be sent even before the background report completes
+    # session.ended must already be sent BEFORE the background report is allowed to complete
     event_types = [f["type"] for f in fake_ws.sent]
     assert "session.ended" in event_types
-    # User interruption arriving after completion must not break or duplicate anything
+    assert session.report is None
+    # User interruption arriving after completion must not break or cancel report persistence
     await gw_agent._handle({
         "type": "user.interrupted",
         "session_id": gateway_id,
         "turn_id": "turn-fast-end",
         "heard_text": "Understood",
     })
-    await asyncio.sleep(0.25)
-    assert report_started.is_set()
+    await asyncio.wait_for(report_started.wait(), timeout=2.0)
+    release_report.set()
+    if gw_agent._bg_tasks:
+        await asyncio.gather(*list(gw_agent._bg_tasks))
+    assert session.report is not None
 
 
 # --- 5. AI Interviewer Intelligence, Hybrid Evaluation & Report Coaching Tests ---

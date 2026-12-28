@@ -8,6 +8,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import websockets
@@ -73,6 +74,7 @@ class VoiceGatewayAgent:
         self._seen_turns: set[tuple[str, str]] = set()
         self._seen_turns_order: deque[tuple[str, str]] = deque()
         self._ended_gateway_sessions: set[str] = set()
+        self._finalized_report_sessions: set[str] = set()
 
     def stop(self) -> None:
         self._stop.set()
@@ -98,6 +100,7 @@ class VoiceGatewayAgent:
         )
         self._spoken_text = {k: v for k, v in self._spoken_text.items() if k[0] != gateway_id}
         self._ended_gateway_sessions.discard(gateway_id)
+        self._finalized_report_sessions.discard(gateway_id)
 
     async def shutdown(self) -> None:
         """Stop the agent loop, close the socket, and cancel any in-flight session/report tasks."""
@@ -145,21 +148,26 @@ class VoiceGatewayAgent:
         if session_id:
             key = f"{session_id}:outbound"
             if len(self._seq) >= _MAX_SEQ_ENTRIES and key not in self._seq:
-                self._seq.pop(next(iter(self._seq)), None)
+                active_keys = {f"{gid}:outbound" for gid in self._active_tasks}
+                evictable = next((k for k in self._seq if k not in active_keys), None)
+                if evictable is not None:
+                    self._seq.pop(evictable, None)
             self._seq[key] = self._seq.get(key, 0) + 1
             frame.update(session_id=session_id, seq=self._seq[key])
         frame.update(payload)
         return frame
 
-    async def send(self, kind: str, session_id: str | None = None, **payload: Any) -> None:
+    async def send(self, kind: str, session_id: str | None = None, **payload: Any) -> bool:
         connection = self._connection
         if connection is None:
-            return
+            return False
         try:
             await connection.send(json.dumps(self._frame(kind, session_id, **payload)))
+            return True
         except Exception as exc:
             record_voice_error("send_error")
             logger.warning("Failed to send Voice Gateway frame type=%s session_id=%s: %s", kind, session_id, exc)
+            return False
 
     async def run_forever(self) -> None:
         delay = 0.5
@@ -415,13 +423,19 @@ class VoiceGatewayAgent:
             async with store.get_session_lock(session.id):
                 await store.bus.publish(session.id, {"type": "transcript.final", "text": text})
                 chunks: list[str] = []
+                send_failed = False
                 async for sentence in stream_interviewer_response(session, text, turn_id=turn_id):
                     chunks.append(sentence)
                     spoken.append(sentence)
-                    await self.send("speak", gateway_id, turn_id=turn_id, text=sentence, final=False)
+                    ok = await self.send("speak", gateway_id, turn_id=turn_id, text=sentence, final=False)
+                    if self._connection is not None and not ok:
+                        send_failed = True
+                        break
                     await store.bus.publish(session.id, {"type": "interviewer.chunk", "text": sentence})
+                if send_failed:
+                    return
                 await store.save_session(session)
-                await self.send("speak", gateway_id, turn_id=turn_id, text="", final=True, checkpoint={
+                final_ok = await self.send("speak", gateway_id, turn_id=turn_id, text="", final=True, checkpoint={
                     "interview_id": session.id,
                     "round_index": session.current_round_index,
                     "warning_count": session.warning_count,
@@ -429,36 +443,42 @@ class VoiceGatewayAgent:
                     "history": [{"role": t.speaker, "text": t.heard_text or t.text} for t in session.turns[-20:]],
                     "turn_count": len(session.turns),
                 })
+                if self._connection is not None and not final_ok:
+                    return
                 await store.bus.publish(session.id, {"type": "interviewer.final", "text": " ".join(chunks)})
-                if session.status == "completed" and gateway_id not in self._ended_gateway_sessions:
-                    if len(self._ended_gateway_sessions) >= _MAX_ENDED_SESSIONS:
-                        self._ended_gateway_sessions.clear()
-                    self._ended_gateway_sessions.add(gateway_id)
+                if session.status == "completed":
                     reason = session.ended_reason or "interview_completed"
-                    # Send session.ended BEFORE generating the LLM report so an interruption
-                    # during report generation can never cancel session shutdown on the gateway.
-                    await self.send("session.ended", gateway_id, reason=reason)
-                    self._seq.pop(f"{gateway_id}:outbound", None)
+                    if gateway_id not in self._ended_gateway_sessions:
+                        if len(self._ended_gateway_sessions) >= _MAX_ENDED_SESSIONS:
+                            self._ended_gateway_sessions.clear()
+                        self._ended_gateway_sessions.add(gateway_id)
+                        # Send session.ended BEFORE generating the LLM report so an interruption
+                        # during report generation can never cancel session shutdown on the gateway.
+                        await self.send("session.ended", gateway_id, reason=reason)
+                        self._seq.pop(f"{gateway_id}:outbound", None)
 
-                    async def _finalize_report_and_notify() -> None:
-                        try:
-                            async with store.get_session_lock(session.id):
-                                if session.report is None:
-                                    session.report = await generate_assessment_report(session)
-                                    await store.save_session(session)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            logger.warning(
-                                "Background report generation failed interview=%s: %s",
-                                session.id,
-                                exc,
+                    if gateway_id not in self._finalized_report_sessions:
+                        self._finalized_report_sessions.add(gateway_id)
+
+                        async def _finalize_report_and_notify() -> None:
+                            try:
+                                async with store.get_session_lock(session.id):
+                                    if session.report is None:
+                                        session.report = await generate_assessment_report(session)
+                                        await store.save_session(session)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "Background report generation failed interview=%s: %s",
+                                    session.id,
+                                    exc,
+                                )
+                            await store.bus.publish(
+                                session.id, {"type": "voice.session", "connected": False, "reason": reason}
                             )
-                        await store.bus.publish(
-                            session.id, {"type": "voice.session", "connected": False, "reason": reason}
-                        )
 
-                    self._track_bg_task(asyncio.create_task(_finalize_report_and_notify()))
+                        self._track_bg_task(asyncio.create_task(_finalize_report_and_notify()))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -507,6 +527,14 @@ async def gateway_status() -> dict[str, Any]:
 
 async def gateway_proxy(method: str, path: str, *, json_body: dict[str, Any] | None = None,
                         token: str | None = None) -> httpx.Response:
+    base_url = settings.voice_gateway_http_url.rstrip("/")
+    if token:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError(
+                "Remote Voice Gateway requests carrying credentials must use https://"
+            )
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with httpx.AsyncClient(timeout=20) as client:
-        return await client.request(method, f"{settings.voice_gateway_http_url.rstrip('/')}{path}", json=json_body, headers=headers)
+        return await client.request(method, f"{base_url}{path}", json=json_body, headers=headers)
