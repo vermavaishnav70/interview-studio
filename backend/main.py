@@ -10,12 +10,13 @@ from typing import Any
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.auth import AuthenticatedUser, authenticate_websocket, get_current_user, require_admin
 from backend.config import settings
 from backend.models import CandidateProfile, InterviewSession, RoleLevel
+from backend.rate_limit import enforce_llm_rate_limit, rate_limiter, ws_limiter
 from backend.services.interview_orchestrator import build_default_rounds, build_opening_question, stream_interviewer_response
 from backend.services.llm_client import llm_service
 from backend.services.report_generator import generate_assessment_report
@@ -38,6 +39,7 @@ logger = logging.getLogger("backend.api")
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    settings.validate_production_settings()
     await store.init()
     task = asyncio.create_task(agent.run_forever()) if settings.voice_gateway_enabled else None
     application.state.voice_task = task
@@ -56,6 +58,7 @@ async def lifespan(application: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
+    await rate_limiter.close()
     await store.close()
 
 
@@ -69,6 +72,36 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+_HTTPS_EXEMPT_PATHS = {"/api/health", "/api/ready"}
+
+
+def _effective_scheme(headers: Any, url_scheme: str) -> str:
+    forwarded_proto = (headers.get("x-forwarded-proto") or "").strip()
+    if forwarded_proto:
+        first = forwarded_proto.split(",")[0].strip().lower()
+        if first:
+            return first
+    return (url_scheme or "").lower()
+
+
+def _should_enforce_https() -> bool:
+    return bool(settings.enforce_https or settings.environment == "production")
+
+
+@app.middleware("http")
+async def https_enforcement_middleware(request: Request, call_next):
+    if _should_enforce_https():
+        scheme = _effective_scheme(request.headers, request.url.scheme)
+        if request.url.path not in _HTTPS_EXEMPT_PATHS and scheme != "https":
+            https_url = str(request.url.replace(scheme="https"))
+            return RedirectResponse(url=https_url, status_code=307)
+        response = await call_next(request)
+        if scheme == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -260,7 +293,7 @@ async def list_profiles(user: AuthenticatedUser = Depends(get_current_user)) -> 
     return [p.model_dump(mode="json") for p in profiles]
 
 
-@app.post("/api/profiles/analyze")
+@app.post("/api/profiles/analyze", dependencies=[Depends(enforce_llm_rate_limit)])
 async def analyze_text(
     body: AnalyzeText,
     user: AuthenticatedUser = Depends(get_current_user),
@@ -276,7 +309,7 @@ async def analyze_text(
     return profile.model_dump(mode="json")
 
 
-@app.post("/api/profiles/upload")
+@app.post("/api/profiles/upload", dependencies=[Depends(enforce_llm_rate_limit)])
 async def upload_resume(
     file: UploadFile = File(...),
     target_role: str = Form("Software Engineer"),
@@ -355,7 +388,7 @@ async def get_interview(
     return (await _owned_session(interview_id, user)).model_dump(mode="json")
 
 
-@app.post("/api/interviews/{interview_id}/turn")
+@app.post("/api/interviews/{interview_id}/turn", dependencies=[Depends(enforce_llm_rate_limit)])
 async def candidate_turn(
     interview_id: str,
     body: CandidateAnswer,
@@ -379,7 +412,7 @@ async def candidate_turn(
     return payload
 
 
-@app.post("/api/interviews/{interview_id}/report")
+@app.post("/api/interviews/{interview_id}/report", dependencies=[Depends(enforce_llm_rate_limit)])
 async def get_report(
     interview_id: str,
     force: bool = Query(default=False),
@@ -398,6 +431,11 @@ async def get_report(
 
 @app.websocket("/api/interviews/{interview_id}/events")
 async def interview_events(websocket: WebSocket, interview_id: str) -> None:
+    if _should_enforce_https():
+        ws_scheme = _effective_scheme(websocket.headers, websocket.url.scheme)
+        if ws_scheme not in {"https", "wss"}:
+            await websocket.close(code=4403)
+            return
     try:
         user = await authenticate_websocket(websocket)
     except HTTPException:
@@ -407,9 +445,12 @@ async def interview_events(websocket: WebSocket, interview_id: str) -> None:
     if not session or not _can_access(session.user_id, user):
         await websocket.close(code=4404)
         return
-    await websocket.accept()
-    await store.bus.subscribe(interview_id, websocket)
+    if not ws_limiter.acquire(user.user_id):
+        await websocket.close(code=4429)
+        return
     try:
+        await websocket.accept()
+        await store.bus.subscribe(interview_id, websocket)
         while True:
             msg = await websocket.receive_text()
             if msg == "ping":
@@ -420,6 +461,7 @@ async def interview_events(websocket: WebSocket, interview_id: str) -> None:
         logger.debug("WebSocket error interview_id=%s: %s", interview_id, exc)
     finally:
         await store.bus.unsubscribe(interview_id, websocket)
+        ws_limiter.release(user.user_id)
 
 
 @app.get("/api/voice/status")
