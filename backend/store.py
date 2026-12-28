@@ -22,6 +22,7 @@ from backend.db import (
     create_db_engine,
     create_session_factory,
     normalize_async_database_url,
+    redact_database_url,
 )
 from backend.models import CandidateProfile, InterviewSession, utc_now_iso
 from backend.services.resume_analyzer import sanitize_profile_projects
@@ -514,7 +515,7 @@ class InterviewStore:
         await self.bus.start()
         logger.info(
             "Store initialized url=%s profiles=%d interviews=%d skipped_profiles=%d skipped_interviews=%d",
-            self._active_url,
+            redact_database_url(self._active_url),
             len(self._profiles),
             len(self._sessions),
             skipped_profiles,

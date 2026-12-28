@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from backend.db import normalize_async_database_url
+from backend.db import normalize_async_database_url, redact_database_url
 from backend.models import CandidateProfile, InterviewSession
 from backend.store import BoundedTTLCache, InterviewStore, SessionEventBus
 
@@ -74,6 +74,16 @@ def test_normalize_async_database_url() -> None:
         normalize_async_database_url("sqlite+aiosqlite:///local.db")
         == "sqlite+aiosqlite:///local.db"
     )
+
+
+def test_redact_database_url_hides_password() -> None:
+    redacted = redact_database_url("postgresql+asyncpg://alice:s3cr3t-pass@db.example.com:5432/app")
+    assert "s3cr3t-pass" not in redacted
+    assert "alice" in redacted
+    assert "db.example.com:5432/app" in redacted
+    assert redact_database_url("sqlite+aiosqlite:///local.db") == "sqlite+aiosqlite:///local.db"
+    assert redact_database_url("://not a valid url") == "<redacted-database-url>"
+    assert redact_database_url(None) == ""
 
 
 # --- 2. Async SQLAlchemy CRUD, Legacy Migration & user_id Scoping ---

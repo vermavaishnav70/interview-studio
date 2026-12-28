@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlalchemy import String, Text, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -59,6 +60,16 @@ def normalize_async_database_url(url: str) -> str:
     if cleaned.startswith("postgresql://"):
         return "postgresql+asyncpg://" + cleaned[len("postgresql://") :]
     return cleaned
+
+
+def redact_database_url(url: str | None) -> str:
+    """Return a log-safe database URL with any password redacted."""
+    if not url:
+        return ""
+    try:
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:
+        return "<redacted-database-url>"
 
 
 def create_db_engine(url: str) -> AsyncEngine:
