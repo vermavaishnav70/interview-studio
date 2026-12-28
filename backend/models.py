@@ -142,6 +142,11 @@ class InterviewTurn(BaseModel):
     invalid_answer: bool = False
     rubric_score: int | None = Field(default=None, ge=0, le=5)
     rubric_breakdown: dict[str, int] | None = None
+    technical_accuracy: Literal[
+        "accurate", "partially_accurate", "inaccurate", "not_applicable"
+    ] | None = None
+    evaluation_summary: str = ""
+    probe_angle: str = ""
     timestamp: str = Field(default_factory=utc_now_iso)
 
 

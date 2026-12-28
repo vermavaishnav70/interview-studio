@@ -1,23 +1,38 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.config import settings
-from backend.models import CandidateProfile, InterviewSession, RoleLevel
+from backend.models import InterviewSession, RoleLevel
 from backend.services.interview_orchestrator import build_default_rounds, build_opening_question, stream_interviewer_response
+from backend.services.llm_client import llm_service
 from backend.services.report_generator import generate_assessment_report
 from backend.services.resume_analyzer import ResumeValidationError, analyze_resume_and_jd, extract_text_from_upload
 from backend.store import store
 from backend.voice_gateway_client.client import agent, gateway_proxy, gateway_status
+
+
+def _configure_logging() -> None:
+    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s level=%(levelname)s logger=%(name)s msg=%(message)s",
+    )
+
+
+_configure_logging()
+logger = logging.getLogger("backend.api")
 
 
 @asynccontextmanager
@@ -25,21 +40,79 @@ async def lifespan(application: FastAPI):
     await store.init()
     task = asyncio.create_task(agent.run_forever()) if settings.voice_gateway_enabled else None
     application.state.voice_task = task
+    logger.info(
+        "Interview Studio API started voice_enabled=%s llm_configured=%s cors_origins=%s",
+        settings.voice_gateway_enabled,
+        llm_service.is_configured,
+        settings.cors_origins_list,
+    )
     yield
-    agent.stop()
+    logger.info("Shutting down Interview Studio API")
+    await agent.shutdown()
     if task:
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
+    await store.bus.close_all()
 
 
 app = FastAPI(title="Interview Studio API", version="1.0.0", lifespan=lifespan)
+
+_cors_origins = settings.cors_origins_list
 app.add_middleware(
-    CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials="*" not in _cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def request_logging_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration_ms = (time.perf_counter() - start) * 1000.0
+        logger.exception(
+            "request_id=%s method=%s path=%s status=500 duration_ms=%.1f",
+            request_id,
+            request.method,
+            request.url.path,
+            duration_ms,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": request_id},
+            headers={"X-Request-ID": request_id},
+        )
+    duration_ms = (time.perf_counter() - start) * 1000.0
+    response.headers["X-Request-ID"] = request_id
+    logger.info(
+        "request_id=%s method=%s path=%s status=%d duration_ms=%.1f",
+        request_id,
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration_ms,
+    )
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    logger.exception("Unhandled error request_id=%s path=%s: %s", request_id, request.url.path, exc)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": request_id},
+        headers={"X-Request-ID": request_id},
+    )
 
 
 async def restart_voice_agent() -> None:
@@ -52,26 +125,73 @@ async def restart_voice_agent() -> None:
 
 
 class AnalyzeText(BaseModel):
-    resume_text: str = Field(min_length=20)
-    target_role: str = "Software Engineer"
+    resume_text: str = Field(min_length=20, max_length=200_000)
+    target_role: str = Field(default="Software Engineer", max_length=120)
     role_level: RoleLevel = "mid"
-    job_description: str = ""
+    job_description: str = Field(default="", max_length=50_000)
+
+    @field_validator("resume_text")
+    @classmethod
+    def _resume_not_blank(cls, v: str) -> str:
+        if len(v.strip()) < 20:
+            raise ValueError("Resume text must contain at least 20 non-whitespace characters")
+        return v
 
 
 class CreateSession(BaseModel):
-    profile_id: str
+    profile_id: str = Field(min_length=1, max_length=64)
     questions_per_round: int = Field(default=4, ge=1, le=8)
 
 
 class CandidateAnswer(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
 
+    @field_validator("text")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Answer text cannot be empty")
+        return v
+
 
 class VoiceConfig(BaseModel):
     http_url: str | None = None
     ws_url: str | None = None
-    agent_id: str | None = None
-    api_key: str | None = None
+    agent_id: str | None = Field(default=None, max_length=100)
+    api_key: str | None = Field(default=None, max_length=512)
+
+    @field_validator("http_url")
+    @classmethod
+    def _validate_http_url(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        cleaned = v.strip().rstrip("/")
+        if not cleaned.startswith(("http://", "https://")):
+            raise ValueError("http_url must start with http:// or https://")
+        return cleaned
+
+    @field_validator("ws_url")
+    @classmethod
+    def _validate_ws_url(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        cleaned = v.strip()
+        if not cleaned.startswith(("ws://", "wss://")):
+            raise ValueError("ws_url must start with ws:// or wss://")
+        return cleaned
+
+
+class CreateVoiceSession(BaseModel):
+    interview_id: str = Field(min_length=1, max_length=64)
+
+
+class VoiceOffer(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    session_token: str = Field(min_length=1)
+    sdp: str = Field(min_length=1)
+    type: str = Field(default="offer", min_length=1)
+    session_id: str | None = None
 
 
 def _session(session_id: str) -> InterviewSession:
@@ -82,8 +202,33 @@ def _session(session_id: str) -> InterviewSession:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict[str, Any]:
+    db_ok, db_error = await store.check_db_health()
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database": {"ok": db_ok, "error": db_error},
+        "llm": {"configured": llm_service.is_configured},
+        "voice": {
+            "enabled": settings.voice_gateway_enabled,
+            "connected": agent.connected,
+            "last_error": agent.last_error,
+        },
+        "counts": {
+            "profiles": len(store.list_profiles()),
+            "interviews": len(store.list_sessions()),
+        },
+    }
+
+
+@app.get("/api/ready")
+async def readiness() -> JSONResponse:
+    db_ok, db_error = await store.check_db_health()
+    payload = {
+        "ready": db_ok,
+        "database": {"ok": db_ok, "error": db_error},
+        "llm_configured": llm_service.is_configured,
+    }
+    return JSONResponse(status_code=200 if db_ok else 503, content=payload)
 
 
 @app.get("/api/profiles")
@@ -113,9 +258,12 @@ async def upload_resume(
     filename = file.filename or "resume.txt"
     if not filename.lower().endswith((".pdf", ".docx", ".txt", ".md")):
         raise HTTPException(415, "Upload a PDF, DOCX, TXT, or Markdown resume")
-    content = await file.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(413, "Resume must be 10 MB or smaller")
+    max_bytes = settings.max_upload_size_mb * 1024 * 1024
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(413, f"Resume must be {settings.max_upload_size_mb} MB or smaller")
+    if not content:
+        raise HTTPException(422, "The uploaded file is empty")
     try:
         text = extract_text_from_upload(filename, content)
     except Exception as exc:
@@ -169,30 +317,34 @@ async def get_interview(interview_id: str) -> dict[str, Any]:
 @app.post("/api/interviews/{interview_id}/turn")
 async def candidate_turn(interview_id: str, body: CandidateAnswer) -> dict[str, Any]:
     session = _session(interview_id)
-    if session.status == "completed":
-        raise HTTPException(409, "This interview is complete")
-    before = len(session.turns)
-    async for _ in stream_interviewer_response(session, body.text.strip()):
-        pass
-    await store.save_session(session)
-    new_turns = session.turns[before:]
-    if session.status == "completed":
-        await generate_assessment_report(session)
+    async with store.get_session_lock(interview_id):
+        if session.status == "completed":
+            raise HTTPException(409, "This interview is complete")
+        before = len(session.turns)
+        async for _ in stream_interviewer_response(session, body.text.strip()):
+            pass
         await store.save_session(session)
-    payload = {"type": "turn.completed", "turns": [t.model_dump(mode="json") for t in new_turns],
-               "session": session.model_dump(mode="json")}
+        new_turns = session.turns[before:]
+        if session.status == "completed":
+            await generate_assessment_report(session)
+            await store.save_session(session)
+        payload = {"type": "turn.completed", "turns": [t.model_dump(mode="json") for t in new_turns],
+                   "session": session.model_dump(mode="json")}
     await store.bus.publish(interview_id, payload)
     return payload
 
 
 @app.post("/api/interviews/{interview_id}/report")
-async def get_report(interview_id: str) -> dict[str, Any]:
+async def get_report(interview_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
     session = _session(interview_id)
-    if not session.turns:
-        raise HTTPException(409, "Complete at least one interview turn first")
-    report = await generate_assessment_report(session)
-    await store.save_session(session)
-    return report.model_dump(mode="json")
+    async with store.get_session_lock(interview_id):
+        if not session.turns:
+            raise HTTPException(409, "Complete at least one interview turn first")
+        if not force and session.status == "completed" and session.report is not None:
+            return session.report.model_dump(mode="json")
+        report = await generate_assessment_report(session)
+        await store.save_session(session)
+        return report.model_dump(mode="json")
 
 
 @app.websocket("/api/interviews/{interview_id}/events")
@@ -204,9 +356,13 @@ async def interview_events(websocket: WebSocket, interview_id: str) -> None:
     await store.bus.subscribe(interview_id, websocket)
     try:
         while True:
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
         pass
+    except Exception as exc:
+        logger.debug("WebSocket error interview_id=%s: %s", interview_id, exc)
     finally:
         await store.bus.unsubscribe(interview_id, websocket)
 
@@ -219,11 +375,11 @@ async def voice_status() -> dict[str, Any]:
 @app.post("/api/voice/config")
 async def voice_config(body: VoiceConfig) -> dict[str, Any]:
     if body.http_url:
-        settings.voice_gateway_http_url = body.http_url.rstrip("/")
+        settings.voice_gateway_http_url = body.http_url
     if body.ws_url:
         settings.voice_gateway_ws_url = body.ws_url
-    if body.agent_id:
-        settings.voice_gateway_agent_id = body.agent_id
+    if body.agent_id and body.agent_id.strip():
+        settings.voice_gateway_agent_id = body.agent_id.strip()
     if body.api_key:
         settings.voice_gateway_agent_key = body.api_key
     await restart_voice_agent()
@@ -252,19 +408,23 @@ async def provision_voice_key() -> dict[str, Any]:
 
 
 @app.post("/api/voice/sessions")
-async def create_voice_session(body: dict[str, Any]) -> dict[str, Any]:
-    interview_id = str(body.get("interview_id", ""))
-    session = _session(interview_id)
+async def create_voice_session(body: CreateVoiceSession) -> dict[str, Any]:
+    session = _session(body.interview_id)
     try:
-        response = await gateway_proxy("POST", "/api/sessions", json_body={
-            "agent_id": settings.voice_gateway_agent_id,
-            "client_id": f"web-{interview_id}",
-            "agent_config": {"interview_id": interview_id, "profile_id": session.profile_id},
-        })
+        response = await gateway_proxy(
+            "POST",
+            "/api/sessions",
+            json_body={
+                "agent_id": settings.voice_gateway_agent_id,
+                "client_id": f"web-{body.interview_id}",
+                "agent_config": {"interview_id": body.interview_id, "profile_id": session.profile_id},
+            },
+            token=settings.voice_gateway_agent_key,
+        )
         if response.is_error:
             raise HTTPException(response.status_code, response.text[:400])
         result = response.json()
-        await store.bind_gateway_session(interview_id, str(result.get("session_id", "")))
+        await store.bind_gateway_session(body.interview_id, str(result.get("session_id", "")))
         return result
     except HTTPException:
         raise
@@ -273,22 +433,34 @@ async def create_voice_session(body: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/voice/offer")
-async def voice_offer(body: dict[str, Any]) -> Any:
-    token = str(body.pop("session_token", ""))
-    if not token:
-        raise HTTPException(400, "session_token is required")
-    response = await gateway_proxy("POST", "/api/offer", json_body=body, token=token)
-    if response.is_error:
-        raise HTTPException(response.status_code, response.text[:400])
-    return response.json()
+async def voice_offer(body: VoiceOffer) -> Any:
+    payload = body.model_dump(exclude_none=True)
+    token = str(payload.pop("session_token", ""))
+    try:
+        response = await gateway_proxy("POST", "/api/offer", json_body=payload, token=token)
+        if response.is_error:
+            raise HTTPException(response.status_code, response.text[:400])
+        return response.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Voice Gateway offer failed: {exc}") from exc
 
 
 @app.delete("/api/voice/sessions/{gateway_session_id}")
-async def delete_voice_session(gateway_session_id: str, session_token: str) -> dict[str, Any]:
-    response = await gateway_proxy("DELETE", f"/api/sessions/{gateway_session_id}", token=session_token)
-    if response.is_error:
-        raise HTTPException(response.status_code, response.text[:400])
-    return response.json() if response.content else {"ended": True}
+async def delete_voice_session(
+    gateway_session_id: str,
+    session_token: str = Query(..., min_length=1),
+) -> dict[str, Any]:
+    try:
+        response = await gateway_proxy("DELETE", f"/api/sessions/{gateway_session_id}", token=session_token)
+        if response.is_error:
+            raise HTTPException(response.status_code, response.text[:400])
+        return response.json() if response.content else {"ended": True}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Could not end gateway session: {exc}") from exc
 
 
 @app.get("/api/voice/settings")

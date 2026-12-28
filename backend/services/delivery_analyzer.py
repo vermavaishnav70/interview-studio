@@ -84,7 +84,7 @@ def analyze_candidate_delivery(
     tech_used: list[str] = []
     if candidate_known_skills:
         for skill in candidate_known_skills:
-            if skill and re.search(rf"\b{re.escape(skill.lower())}\b", lowered):
+            if skill and re.search(rf"(?<![\w#+]){re.escape(skill.lower())}(?![\w#+])", lowered):
                 tech_used.append(skill)
 
     filler_rate = round((filler_count / max(1, word_count)) * 100, 2)

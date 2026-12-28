@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import re
 import uuid
 from pypdf import PdfReader
@@ -15,6 +16,8 @@ from backend.models import (
     WorkExperienceItem,
 )
 from backend.services.llm_client import llm_service
+
+logger = logging.getLogger(__name__)
 
 
 class ResumeValidationError(ValueError):
@@ -62,9 +65,13 @@ _BULLET_ACTION_VERBS = {
 }
 
 
+_YAML_FRONTMATTER_RE = re.compile(r"\A---\s*\n[\s\S]*?\n---\s*(?:\n|$)")
+
+
 def _normalize_resume_text(text: str) -> str:
-    """Replace PDF private-use/C1 bullet glyphs with '- ' and strip control characters."""
-    normalized = _LEADING_BULLET_GLYPH_RE.sub("- ", text or "")
+    """Strip YAML frontmatter, replace PDF private-use/C1 bullet glyphs with '- ', and strip control characters."""
+    cleaned = _YAML_FRONTMATTER_RE.sub("", text or "")
+    normalized = _LEADING_BULLET_GLYPH_RE.sub("- ", cleaned)
     return _CONTROL_CHARS_RE.sub("", normalized)
 
 
@@ -85,8 +92,10 @@ def _is_project_bullet_or_continuation(line: str) -> bool:
 
 
 def _clean_project_title(raw: str) -> str:
-    """Strip control chars, link labels like (Github), (Demo), URLs, and trailing dates."""
+    """Strip control chars, markdown links/emphasis, link labels like (Github), (Demo), URLs, and trailing dates."""
     title = _CONTROL_CHARS_RE.sub("", raw or "")
+    title = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", title)
+    title = re.sub(r"[*_`]+", "", title)
     title = re.sub(r"^[#*\-•]+\s*", "", title).strip()
     title = title.split("|")[0].split("—")[0].strip()
     title = re.sub(r"https?://\S+", "", title)
@@ -230,15 +239,47 @@ CONCEPT_CATALOG = {
 
 
 def extract_text_from_upload(filename: str, content: bytes) -> str:
+    if not content:
+        raise ValueError("Uploaded file is empty")
     lower = filename.lower()
     if lower.endswith(".pdf"):
-        reader = PdfReader(io.BytesIO(content))
+        try:
+            reader = PdfReader(io.BytesIO(content))
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted PDF file: {exc}") from exc
+        if getattr(reader, "is_encrypted", False):
+            raise ValueError("Encrypted PDF resumes are not supported; please upload an unencrypted PDF or DOCX.")
         pages = [page.extract_text() or "" for page in reader.pages]
         return _normalize_resume_text("\n".join(pages)).strip()
     if lower.endswith(".docx"):
-        doc = Document(io.BytesIO(content))
-        return _normalize_resume_text("\n".join(p.text for p in doc.paragraphs if p.text.strip())).strip()
-    return _normalize_resume_text(content.decode("utf-8", errors="ignore")).strip()
+        try:
+            doc = Document(io.BytesIO(content))
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted DOCX file: {exc}") from exc
+        chunks: list[str] = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        # Many resumes use 2-column or grid tables for skills/experience/header
+        for table in doc.tables:
+            for row in table.rows:
+                seen_cells: set[int] = set()
+                row_parts: list[str] = []
+                for cell in row.cells:
+                    cell_id = id(cell._tc)
+                    if cell_id in seen_cells:
+                        continue
+                    seen_cells.add(cell_id)
+                    cell_text = "\n".join(
+                        p.text.strip() for p in cell.paragraphs if p.text and p.text.strip()
+                    )
+                    if cell_text:
+                        row_parts.append(cell_text)
+                if row_parts:
+                    chunks.append("\n".join(row_parts))
+        return _normalize_resume_text("\n".join(chunks)).strip()
+    try:
+        decoded = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = content.decode("latin-1", errors="ignore")
+    return _normalize_resume_text(decoded).strip()
 
 
 def _detect_skills_in_text(text: str) -> SkillCategories:
@@ -274,6 +315,7 @@ def _extract_name_and_years(resume_text: str) -> tuple[str, float]:
         if (
             2 <= len(cleaned.split()) <= 4
             and "@" not in cleaned
+            and ":" not in cleaned
             and not any(ch.isdigit() for ch in cleaned)
             and len(cleaned) <= 45
         ):
@@ -281,9 +323,15 @@ def _extract_name_and_years(resume_text: str) -> tuple[str, float]:
             break
 
     years = 0.0
-    yr_match = re.search(r"(\d+(?:\.\d+)?)\+?\s*years?\s+of\s+experience", resume_text, re.I)
+    yr_match = re.search(
+        r"(\d+(?:\.\d+)?)\+?\s*(?:years?\s+(?:of\s+)?experience|yrs?\s+(?:of\s+)?experience|yrs?\b)",
+        resume_text,
+        re.I,
+    )
     if yr_match:
-        years = float(yr_match.group(1))
+        parsed_years = float(yr_match.group(1))
+        if 0.0 <= parsed_years <= 50.0:
+            years = parsed_years
     return candidate_name, years
 
 
@@ -301,13 +349,29 @@ def _extract_sections(resume_text: str) -> dict[str, list[str]]:
             "professional experience",
             "employment",
             "career history",
+            "work history",
         }:
             current = "experience"
             continue
-        if low in {"projects", "key projects", "selected projects", "technical projects"}:
+        if low in {
+            "projects",
+            "key projects",
+            "selected projects",
+            "technical projects",
+            "personal projects",
+            "academic projects",
+        }:
             current = "projects"
             continue
-        if low in {"education", "skills", "technical skills", "certifications", "summary"}:
+        if low in {
+            "education",
+            "skills",
+            "technical skills",
+            "core competencies",
+            "certifications",
+            "summary",
+            "professional summary",
+        }:
             current = "other"
             continue
         sections[current].append(line)
@@ -469,14 +533,29 @@ async def analyze_resume_and_jd(
         )
         if llm_json:
             try:
+                clean_llm = {k: v for k, v in llm_json.items() if v is not None}
+                # Never let LLM keys overwrite server-controlled fields
+                for reserved in ("id", "raw_resume_text", "target_role", "role_level", "job_description"):
+                    clean_llm.pop(reserved, None)
                 prof = CandidateProfile(
                     id=profile_id,
                     raw_resume_text=resume_text,
                     target_role=target_role,
                     role_level=role_level,
                     job_description=job_description,
-                    **llm_json,
+                    **clean_llm,
                 )
+                if not prof.technical_skills.all_skills:
+                    prof.technical_skills.all_skills = list(
+                        dict.fromkeys(
+                            [
+                                *prof.technical_skills.languages,
+                                *prof.technical_skills.frameworks,
+                                *prof.technical_skills.databases_and_infra,
+                                *prof.technical_skills.concepts_and_domains,
+                            ]
+                        )
+                    )
                 sanitize_profile_projects(prof)
                 if (
                     not prof.technical_skills.all_skills
@@ -492,8 +571,8 @@ async def analyze_resume_and_jd(
                 return prof
             except ResumeValidationError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("LLM resume profile validation failed; falling back to local parser: %s", exc)
 
     # Deterministic, strict local extraction (no fabricated jobs or projects)
     candidate_name, years = _extract_name_and_years(resume_text)
@@ -555,12 +634,17 @@ async def analyze_resume_and_jd(
     ]
 
     level_label = role_level.capitalize()
+    role_title = (
+        target_role
+        if target_role.lower().startswith(role_level.lower())
+        else f"{level_label} {target_role}"
+    )
     if work_experience and years > 0:
-        headline = f"{level_label} {target_role} • {years:g}+ yrs experience"
+        headline = f"{role_title} • {years:g}+ yrs experience"
     elif projects:
-        headline = f"{level_label} {target_role} • Project-focused profile"
+        headline = f"{role_title} • Project-focused profile"
     else:
-        headline = f"{level_label} {target_role}"
+        headline = role_title
 
     exp_part = (
         f"{len(work_experience)} work role(s) and {len(projects)} project(s)"
@@ -568,7 +652,7 @@ async def analyze_resume_and_jd(
         else f"{len(projects)} project(s)"
     )
     summary = (
-        f"{candidate_name} ({level_label} {target_role}) with skills in "
+        f"{candidate_name} ({role_title}) with skills in "
         f"{', '.join(resume_skills.all_skills[:6]) or 'software engineering'}, "
         f"highlighting {exp_part}."
     )

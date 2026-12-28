@@ -144,10 +144,16 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         )
     )
 
+    # Prevent a 1-turn incomplete interview from earning a high score or Strong Hire/Hire verdict
+    limited_evidence_cap = len(valid_turns) == 1
+    if limited_evidence_cap:
+        overall_score = min(overall_score, 68)
+
     speaking_analytics: dict[str, float | int | str] = {
         "total_responses": len(candidate_turns),
         "valid_responses": len(valid_turns),
         "invalid_answers_count": invalid_count,
+        "limited_evidence_capped": int(limited_evidence_cap),
         "guardrail_warnings": session.warning_count,
         "ended_reason": session.ended_reason or "completed",
         "total_words_spoken": total_words,
@@ -162,26 +168,56 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
 
     # Optional LLM enrichment on top of real transcript + telemetry (only when valid answers exist)
     if llm_service.is_configured and valid_turns:
-        transcript_dump = "\n".join(
-            f"[{t.round_type.upper()}] {t.speaker.upper()} ({t.interviewer_name or p.candidate_name}): {t.text}"
-            for t in session.turns
-        )
+        transcript_lines: list[str] = []
+        for t in session.turns:
+            line = f"[{t.round_type.upper()}] {t.speaker.upper()} ({t.interviewer_name or p.candidate_name}): {t.text}"
+            if t.speaker == "candidate" and t.rubric_score is not None:
+                extras: list[str] = [f"rubric={t.rubric_score}/5"]
+                if t.technical_accuracy:
+                    extras.append(f"accuracy={t.technical_accuracy}")
+                if t.evaluation_summary:
+                    extras.append(f"note={t.evaluation_summary}")
+                if t.probe_angle:
+                    extras.append(f"gap={t.probe_angle}")
+                line += f"  [{' | '.join(extras)}]"
+            transcript_lines.append(line)
+        transcript_dump = "\n".join(transcript_lines)
+        projects_ctx = "; ".join(
+            f"{pr.name} ({', '.join(pr.tech_stack[:4])}): {pr.description[:120]}"
+            for pr in p.projects[:3]
+        ) or "None listed"
+        stretch_ctx = ", ".join(p.jd_alignment.missing_or_stretch_skills[:5]) or "None specified"
+
         llm_report = await llm_service.complete_json(
             system_prompt=(
-                "You are an executive interview assessment committee evaluating a mock interview transcript. "
+                "You are a Staff Engineering hiring committee writing a rigorous, evidence-grounded coaching report "
+                "from a mock technical interview transcript. "
+                "STRICT RULES:\n"
+                "- Cite specific technical claims, mechanisms, trade-offs, numbers, errors, or omissions from the candidate's actual answers.\n"
+                "- NEVER write generic boilerplate (avoid vague lines like 'Addressed prompts directly' or 'Good foundational knowledge' without concrete evidence).\n"
+                "- If the candidate made a technical inaccuracy or gave a shallow answer, state it candidly and show the exact stronger technical answer.\n"
+                "- Calibrate feedback to the candidate's target role level.\n"
                 "Return strict JSON with keys: executive_summary, communication_vs_knowledge_insight, "
                 "technical_knowledge {summary, strengths[], gaps[], evidence[]}, "
                 "communication_skills {summary, strengths[], gaps[], evidence[]}, "
                 "problem_solving {summary, strengths[], gaps[], evidence[]}, "
                 "confidence_and_delivery {summary, strengths[], gaps[], evidence[]}, "
+                "question_reviews [{question_index (0-based int matching Q&A order), what_worked, how_to_improve}], "
                 "areas_of_improvement [{area, priority ('High'|'Medium'|'Low'), observed_weakness, actionable_recommendation, practice_exercise, example_upgrade}]."
             ),
             user_prompt=(
-                f"Candidate: {p.candidate_name} | Target Role: {p.target_role}\n"
-                f"Resume Skills: {', '.join(p.technical_skills.all_skills)}\n"
-                f"Telemetry: {speaking_analytics}\n\n"
+                f"Candidate: {p.candidate_name} | Target Role: {p.role_level}-level {p.target_role}\n"
+                f"Resume Skills: {', '.join(p.technical_skills.all_skills[:12])}\n"
+                f"Projects: {projects_ctx}\n"
+                f"JD Stretch Skills: {stretch_ctx}\n"
+                f"Scores: overall={overall_score}, technical={tech_score}, communication={comm_score}, "
+                f"problem_solving={prob_score}, confidence={conf_score}\n"
+                f"Telemetry: {speaking_analytics}\n"
+                f"Q&A Count: {len(qa_pairs)}\n\n"
                 f"TRANSCRIPT:\n{transcript_dump[:12000]}"
             ),
+            temperature=0.25,
+            timeout=25.0,
         )
     else:
         llm_report = None
@@ -228,21 +264,38 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
             )
         )
 
-    # Question-by-question reviews
+    # Question-by-question reviews (prefer LLM evidence-grounded reviews when available)
+    llm_q_reviews: dict[int, dict] = {}
+    if isinstance(llm_report, dict) and isinstance(llm_report.get("question_reviews"), list):
+        for pos, item in enumerate(llm_report["question_reviews"]):
+            if isinstance(item, dict):
+                q_idx = item.get("question_index")
+                target_idx = q_idx if isinstance(q_idx, int) and not isinstance(q_idx, bool) else pos
+                llm_q_reviews[target_idx] = item
+
     question_reviews: list[QuestionReviewItem] = []
-    for q_turn, a_turn in qa_pairs:
+    for pair_idx, (q_turn, a_turn) in enumerate(qa_pairs):
         dm = a_turn.delivery_metrics
         qe = a_turn.quick_eval or {}
         q_score = int(round(mean(qe.values()))) if qe else 0
         worked_parts: list[str] = []
         improve_parts: list[str] = []
 
+        llm_qr = llm_q_reviews.get(pair_idx, {})
+        llm_worked = str(llm_qr.get("what_worked") or "").strip()
+        llm_improve = str(llm_qr.get("how_to_improve") or "").strip()
+
         if a_turn.invalid_answer or q_score == 0:
             worked_parts.append("No valid, on-topic answer was recorded for this question (0/5).")
             improve_parts.append(
                 "Provide a direct, concrete answer tied to the interview question and your own experience."
             )
+        elif llm_worked and llm_improve:
+            worked_parts.append(llm_worked)
+            improve_parts.append(llm_improve)
         elif dm:
+            if a_turn.evaluation_summary:
+                worked_parts.append(a_turn.evaluation_summary)
             if dm.technical_terms_used:
                 worked_parts.append(
                     f"Anchored explanation with concrete domain terms ({', '.join(dm.technical_terms_used[:3])})."
@@ -254,7 +307,13 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
             if not worked_parts:
                 worked_parts.append("Addressed the interviewer's prompt directly.")
 
-            if dm.word_count < 25:
+            if a_turn.technical_accuracy == "inaccurate":
+                improve_parts.append(
+                    "Verify the core technical claim here—the explanation contained an inaccuracy that should be corrected."
+                )
+            if a_turn.probe_angle:
+                improve_parts.append(f"Go deeper on: {a_turn.probe_angle}")
+            if dm.word_count < 20 and not a_turn.probe_angle:
                 improve_parts.append(
                     "Expand beyond a headline summary—walk through context, your specific technical decision, and the measurable result."
                 )
@@ -266,7 +325,7 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
                 improve_parts.append(
                     f"Replace verbal fillers ({', '.join(dm.filler_words_found[:3])}) with a silent 1-second pause."
                 )
-            if dm.structure_markers_count == 0:
+            if dm.structure_markers_count == 0 and not a_turn.probe_angle:
                 improve_parts.append(
                     "Frame complex answers using Situation -> Trade-off -> Action -> Result."
                 )
@@ -330,6 +389,16 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         return report
 
     # Construct the 4 core dimensions (combining LLM insights if available with deterministic telemetry)
+    def _llm_dim(key: str) -> dict:
+        if isinstance(llm_report, dict) and isinstance(llm_report.get(key), dict):
+            return llm_report[key]
+        return {}
+
+    llm_tech = _llm_dim("technical_knowledge")
+    llm_comm = _llm_dim("communication_skills")
+    llm_prob = _llm_dim("problem_solving")
+    llm_conf = _llm_dim("confidence_and_delivery")
+
     evidence_quotes = [
         f'"{t.text[:140]}{"..." if len(t.text) > 140 else ""}"'
         for t in valid_turns[:3]
@@ -340,7 +409,7 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         score=tech_score,
         verdict=_verdict_label(tech_score),
         summary=(
-            (llm_report or {}).get("technical_knowledge", {}).get("summary")
+            llm_tech.get("summary")
             or (
                 f"Referenced {len(all_tech_terms)} resume/domain technologies ({', '.join(all_tech_terms[:5]) or 'core engineering concepts'}) "
                 f"across {len(candidate_turns)} turns. "
@@ -351,19 +420,19 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
                 )
             )
         ),
-        strengths=(llm_report or {}).get("technical_knowledge", {}).get("strengths")
+        strengths=llm_tech.get("strengths")
         or [
             f"Connected answers to real stack components ({', '.join(all_tech_terms[:4]) or 'core stack'})."
             if all_tech_terms
             else f"Maintained alignment with {p.target_role} responsibilities.",
             "Handled adaptive technical follow-ups constructively without losing context.",
         ],
-        gaps=(llm_report or {}).get("technical_knowledge", {}).get("gaps")
+        gaps=llm_tech.get("gaps")
         or [
             f"Explicitly bridge JD stretch areas ({', '.join(p.jd_alignment.missing_or_stretch_skills[:3]) or 'tail-latency & failure modes'}).",
             "State concrete architectural alternatives you rejected and why.",
         ],
-        evidence=(llm_report or {}).get("technical_knowledge", {}).get("evidence")
+        evidence=llm_tech.get("evidence")
         or evidence_quotes[:2],
     )
 
@@ -372,7 +441,7 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         score=comm_score,
         verdict=_verdict_label(comm_score),
         summary=(
-            (llm_report or {}).get("communication_skills", {}).get("summary")
+            llm_comm.get("summary")
             or (
                 f"Averaged {avg_words} words per response with {total_structure} structural signposts "
                 f"and {total_impact} quantified outcome references. "
@@ -383,20 +452,20 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
                 )
             )
         ),
-        strengths=(llm_report or {}).get("communication_skills", {}).get("strengths")
+        strengths=llm_comm.get("strengths")
         or [
             "Addressed interviewer prompts directly without drifting off-topic.",
             f"Used {total_structure} logical transitions/signposts to organize multi-part thoughts."
             if total_structure > 0
             else "Kept spoken sentences conversational and natural.",
         ],
-        gaps=(llm_report or {}).get("communication_skills", {}).get("gaps")
+        gaps=llm_comm.get("gaps")
         or (
             ["Expand brief answers (< 25 words) with concrete context and measurable outcomes."]
             if avg_words < 30
             else ["Open answers with a 1-sentence headline before unpacking implementation details."]
         ),
-        evidence=(llm_report or {}).get("communication_skills", {}).get("evidence")
+        evidence=llm_comm.get("evidence")
         or evidence_quotes[:2],
     )
 
@@ -405,7 +474,7 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         score=prob_score,
         verdict=_verdict_label(prob_score),
         summary=(
-            (llm_report or {}).get("problem_solving", {}).get("summary")
+            llm_prob.get("summary")
             or (
                 "Evaluated how systematically hypotheses, constraints, trade-offs, and edge cases were reasoned through under dynamic follow-ups. "
                 + (
@@ -415,17 +484,17 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
                 )
             )
         ),
-        strengths=(llm_report or {}).get("problem_solving", {}).get("strengths")
+        strengths=llm_prob.get("strengths")
         or [
             "Adapted smoothly when the interviewer shifted from happy-path design to stress scenarios.",
             "Grounded problem-solving steps in practical engineering experience.",
         ],
-        gaps=(llm_report or {}).get("problem_solving", {}).get("gaps")
+        gaps=llm_prob.get("gaps")
         or [
             "Proactively call out failure modes, observability metrics, and rollback plans before prompted.",
             "Quantify constraints (latency budgets, consistency guarantees, blast radius) early in the answer.",
         ],
-        evidence=(llm_report or {}).get("problem_solving", {}).get("evidence")
+        evidence=llm_prob.get("evidence")
         or evidence_quotes[-2:],
     )
 
@@ -434,7 +503,7 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         score=conf_score,
         verdict=_verdict_label(conf_score),
         summary=(
-            (llm_report or {}).get("confidence_and_delivery", {}).get("summary")
+            llm_conf.get("summary")
             or (
                 f"Recorded a {overall_filler_pct}% filler-word rate ({total_fillers} fillers), "
                 f"{total_hedges} hedging phrases, and {session.interruption_count} barge-in interruption(s). "
@@ -445,14 +514,14 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
                 )
             )
         ),
-        strengths=(llm_report or {}).get("confidence_and_delivery", {}).get("strengths")
+        strengths=llm_conf.get("strengths")
         or [
             f"Maintained a controlled {overall_filler_pct}% filler-word ratio under real-time questioning."
             if overall_filler_pct <= 4.0
             else "Stayed engaged across multi-round transitions.",
             "Maintained steady conversational turn-taking with the interview panel.",
         ],
-        gaps=(llm_report or {}).get("confidence_and_delivery", {}).get("gaps")
+        gaps=llm_conf.get("gaps")
         or [
             f"Trim verbal fillers ({', '.join(all_filler_words[:4]) or 'um, like, basically'}) by pausing silently before answering.",
             "Replace tentative phrasing ('I think maybe we tried...') with active ownership ('I designed and validated...').",
@@ -567,15 +636,23 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
             "Sharpening proactive trade-off discussion and quantifying impact will push you into the top tier of candidates."
         )
 
-    exec_summary = (
-        (llm_report or {}).get("executive_summary")
-        or (
-            f"{p.candidate_name} completed {len(candidate_turns)} interactive turn(s) for the {p.target_role} simulation, "
-            f"earning an overall readiness score of {overall_score}/100 ({_recommendation_from_score(overall_score)}). "
-            f"In this technical assessment, the interviewer observed {tech_eval.verdict.lower()} technical grounding "
-            f"and {comm_eval.verdict.lower()} verbal structure."
-        )
+    hiring_rec = _recommendation_from_score(overall_score)
+    if limited_evidence_cap and hiring_rec in ("Strong Hire", "Hire"):
+        hiring_rec = "Lean Hire"
+
+    llm_exec = (llm_report or {}).get("executive_summary")
+    fallback_exec = (
+        f"{p.candidate_name} completed {len(candidate_turns)} interactive turn(s) for the {p.target_role} simulation, "
+        f"earning an overall readiness score of {overall_score}/100 ({hiring_rec}). "
+        f"In this technical assessment, the interviewer observed {tech_eval.verdict.lower()} technical grounding "
+        f"and {comm_eval.verdict.lower()} verbal structure."
     )
+    if limited_evidence_cap:
+        fallback_exec += (
+            " Score and recommendation are capped due to limited evidence "
+            "(only 1 substantive answer recorded)."
+        )
+    exec_summary = llm_exec or fallback_exec
 
     report = AssessmentReport(
         report_id=f"rep-{uuid.uuid4().hex[:10]}",
@@ -583,7 +660,7 @@ async def generate_assessment_report(session: InterviewSession) -> AssessmentRep
         candidate_name=p.candidate_name,
         target_role=p.target_role,
         overall_score=overall_score,
-        hiring_recommendation=_recommendation_from_score(overall_score),  # type: ignore[arg-type]
+        hiring_recommendation=hiring_rec,  # type: ignore[arg-type]
         executive_summary=exec_summary,
         communication_vs_knowledge_insight=(
             (llm_report or {}).get("communication_vs_knowledge_insight") or comm_vs_know

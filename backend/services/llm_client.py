@@ -17,17 +17,33 @@ _IDE_ALIAS_TOKENS = ("hydrogen", "neon", "carbon", "argon")
 _GEMINI_FALLBACK_MODEL = "gemini-3-flash-preview"
 
 
-SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_ABBREVIATIONS = {
+    "e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.",
+    "sr.", "jr.", "st.", "no.", "fig.", "approx.", "inc.", "ltd.", "co.",
+    "u.s.", "u.k.", "p.m.", "a.m.", "v.", "al.", "cf.", "est.", "min.", "max.",
+}
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.I)
+_POTENTIAL_BOUNDARY_RE = re.compile(r"([.!?]+)(\s+|\n+)|\n+")
+
+
+def _strip_think_tags(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub(" ", text)
+    # Also strip any unclosed trailing <think> block
+    cleaned = re.sub(r"<think>[\s\S]*$", " ", cleaned, flags=re.I)
+    return cleaned
 
 
 def clean_for_tts(text: str) -> str:
     """
-    Strip markdown formatting, code fences, bullet markers, and URLs so
-    Voice Gateway TTS reads clean, natural spoken sentences verbatim.
+    Strip reasoning tags, markdown formatting, code fences, bullet markers,
+    and URLs so Voice Gateway TTS reads clean, natural spoken sentences verbatim.
     """
     if not text:
         return ""
-    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
+    cleaned = _strip_think_tags(text)
+    cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
     cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
@@ -40,17 +56,98 @@ def clean_for_tts(text: str) -> str:
     return cleaned
 
 
+def _is_non_boundary_period(text: str, punct_end: int) -> bool:
+    """Return True if the period at text[:punct_end] is an abbreviation, initial, or list number."""
+    prefix = text[:punct_end]
+    # Ellipsis "..." followed by lowercase continuation shouldn't split prematurely
+    if prefix.endswith(".."):
+        return False
+    # Extract the trailing token ending with '.'
+    token_match = re.search(r"([A-Za-z0-9._-]+)\.$", prefix)
+    if not token_match:
+        return False
+    token_with_dot = (token_match.group(1) + ".").lower()
+    if token_with_dot in _ABBREVIATIONS:
+        return True
+    # Single-letter initial like "A." or "J." or numbered list marker like "1."
+    raw_token = token_match.group(1)
+    if len(raw_token) == 1 and (raw_token.isalpha() or raw_token.isdigit()):
+        return True
+    # Multi-dot abbreviation like "e.g." or "u.s." where last segment is 1 char
+    if "." in raw_token and len(raw_token.rsplit(".", 1)[-1]) == 1:
+        return True
+    return False
+
+
+def _find_sentence_boundary(text: str) -> tuple[int, int] | None:
+    """
+    Find the first real sentence boundary in `text`, skipping common abbreviations
+    (e.g., i.e., vs., Dr.), initials, decimals (1.5x), and dotted tech names (Node.js).
+    Returns (sentence_end_idx, next_chunk_start_idx) or None.
+    """
+    for match in _POTENTIAL_BOUNDARY_RE.finditer(text):
+        punct = match.group(1)
+        if punct is None:
+            # Bare newline boundary
+            if text[: match.start()].strip():
+                return match.start(), match.end()
+            continue
+        punct_end = match.end(1)
+        next_start = match.end(2)
+        if punct == "." and _is_non_boundary_period(text, punct_end):
+            continue
+        # Don't split on ellipsis if followed by a lowercase word
+        if punct.startswith("..") and next_start < len(text) and text[next_start].islower():
+            continue
+        if text[:punct_end].strip():
+            return punct_end, next_start
+    return None
+
+
 def split_into_sentences(text: str) -> list[str]:
     cleaned = clean_for_tts(text)
     if not cleaned:
         return []
-    parts = [p.strip() for p in SENTENCE_BOUNDARY_RE.split(cleaned) if p.strip()]
     sentences: list[str] = []
-    for part in parts:
-        if part[-1] not in ".!?":
-            part = f"{part}."
-        sentences.append(part)
+    remaining = cleaned
+    while remaining:
+        boundary = _find_sentence_boundary(remaining)
+        if boundary is None:
+            part = remaining.strip()
+            if part:
+                if part[-1] not in ".!?":
+                    part = f"{part}."
+                sentences.append(part)
+            break
+        end_idx, next_start = boundary
+        part = remaining[:end_idx].strip()
+        remaining = remaining[next_start:].lstrip()
+        if part:
+            if part[-1] not in ".!?":
+                part = f"{part}."
+            sentences.append(part)
     return sentences
+
+
+def _parse_json_object(content: str) -> dict[str, Any]:
+    """Parse a JSON object, tolerating <think> tags, markdown code fences, or surrounding prose."""
+    raw = _strip_think_tags(content or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(raw[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise json.JSONDecodeError("Expected JSON object", raw, 0)
 
 
 class LLMService:
@@ -181,6 +278,8 @@ class LLMService:
         system_prompt: str,
         user_prompt: str,
         temperature: float = 0.3,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
         candidates = self._active_candidates()
         if not candidates:
@@ -193,30 +292,60 @@ class LLMService:
 
         for idx, (api_key, base_url, candidate_model) in enumerate(candidates):
             client = self._client_for(api_key, base_url)
+            is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
+            req_kwargs: dict[str, Any] = {
+                "model": candidate_model,
+                "messages": [
+                    {"role": "system", "content": effective_system},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "response_format": {"type": "json_object"},
+            }
+            if is_gemini:
+                req_kwargs["reasoning_effort"] = "none"
+            if max_tokens is not None:
+                req_kwargs["max_tokens"] = max_tokens
+            if timeout is not None:
+                req_kwargs["timeout"] = timeout
             try:
-                resp = await client.chat.completions.create(
-                    model=candidate_model,
-                    messages=[
-                        {"role": "system", "content": effective_system},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    temperature=temperature,
-                    response_format={"type": "json_object"},
-                )
+                try:
+                    resp = await client.chat.completions.create(**req_kwargs)
+                except Exception as first_exc:
+                    status = getattr(first_exc, "status_code", None)
+                    msg = str(first_exc).lower()
+                    retried = False
+                    if status == 400 and ("response_format" in msg or "json" in msg) and "response_format" in req_kwargs:
+                        req_kwargs.pop("response_format", None)
+                        retried = True
+                    if status == 400 and "reasoning" in msg and "reasoning_effort" in req_kwargs:
+                        req_kwargs.pop("reasoning_effort", None)
+                        retried = True
+                    if retried:
+                        resp = await client.chat.completions.create(**req_kwargs)
+                    else:
+                        raise
                 content = resp.choices[0].message.content or "{}"
-                return json.loads(content)
+                return _parse_json_object(content)
             except Exception as exc:
                 should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)
+                if isinstance(exc, json.JSONDecodeError):
+                    should_fallback = True
+                err_detail = str(exc)[:180]
                 if idx + 1 < len(candidates) and should_fallback:
                     logger.warning(
-                        "LLM model %s unavailable (%s); falling back to %s",
+                        "LLM model %s unavailable (%s: %s); falling back to %s",
                         candidate_model,
                         type(exc).__name__,
+                        err_detail,
                         candidates[idx + 1][2],
                     )
                     continue
                 logger.warning(
-                    "LLM complete_json failed on %s: %s", candidate_model, type(exc).__name__
+                    "LLM complete_json failed on %s: %s: %s",
+                    candidate_model,
+                    type(exc).__name__,
+                    err_detail,
                 )
                 return None
         return None
@@ -226,11 +355,14 @@ class LLMService:
         system_prompt: str,
         messages: list[dict[str, str]],
         temperature: float = 0.5,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> AsyncIterator[str]:
         """
         Streams LLM tokens and yields complete, markdown-free sentences as soon as
-        punctuation boundaries arrive (minimizing Voice Gateway time-to-first-audio),
-        with automatic failover across Gemini and Groq candidates.
+        real punctuation boundaries arrive (minimizing Voice Gateway time-to-first-audio),
+        suppressing any <think>...</think> reasoning blocks and skipping abbreviations,
+        with automatic failover across configured providers.
         """
         candidates = self._active_candidates()
         if not candidates:
@@ -238,27 +370,75 @@ class LLMService:
 
         for idx, (api_key, base_url, candidate_model) in enumerate(candidates):
             client = self._client_for(api_key, base_url)
+            is_gemini = "generativelanguage.googleapis.com" in base_url.lower()
             buffer = ""
+            in_think = False
             yielded_any = False
+            req_kwargs: dict[str, Any] = {
+                "model": candidate_model,
+                "messages": [{"role": "system", "content": system_prompt}, *messages],
+                "temperature": temperature,
+                "stream": True,
+                "timeout": timeout if timeout is not None else 10.0,
+            }
+            if is_gemini:
+                req_kwargs["reasoning_effort"] = "none"
+            if max_tokens is not None:
+                req_kwargs["max_tokens"] = max_tokens
             try:
-                stream = await client.chat.completions.create(
-                    model=candidate_model,
-                    messages=[{"role": "system", "content": system_prompt}, *messages],
-                    temperature=temperature,
-                    stream=True,
-                )
+                try:
+                    stream = await client.chat.completions.create(**req_kwargs)
+                except Exception as first_exc:
+                    status = getattr(first_exc, "status_code", None)
+                    msg = str(first_exc).lower()
+                    if status == 400 and "reasoning" in msg and "reasoning_effort" in req_kwargs:
+                        req_kwargs.pop("reasoning_effort", None)
+                        stream = await client.chat.completions.create(**req_kwargs)
+                    else:
+                        raise
                 async for chunk in stream:
                     delta = chunk.choices[0].delta.content if chunk.choices else None
                     if not delta:
                         continue
                     buffer += delta
+
+                    # Suppress <think>...</think> blocks before sentence splitting
                     while True:
-                        match = re.search(r"([.!?])(\s+|\n+)", buffer)
-                        if not match:
+                        if in_think:
+                            end_tag = re.search(r"</think>", buffer, flags=re.I)
+                            if not end_tag:
+                                buffer = buffer[-16:]
+                                break
+                            buffer = buffer[end_tag.end() :]
+                            in_think = False
+                            continue
+                        start_tag = re.search(r"<think>", buffer, flags=re.I)
+                        if start_tag:
+                            # Keep any text before <think> and enter think mode
+                            before = buffer[: start_tag.start()]
+                            buffer = buffer[start_tag.end() :]
+                            in_think = True
+                            if before.strip():
+                                for s in split_into_sentences(before):
+                                    yielded_any = True
+                                    yield s
+                            continue
+                        break
+
+                    if in_think:
+                        continue
+
+                    # Avoid flushing while a partial "<think" tag might be arriving at the tail
+                    if "<" in buffer[-8:] and ">" not in buffer[-8:]:
+                        continue
+
+                    while True:
+                        boundary = _find_sentence_boundary(buffer)
+                        if boundary is None:
                             break
-                        end_idx = match.start(2)
+                        end_idx, next_start = boundary
                         raw_sentence = buffer[:end_idx]
-                        buffer = buffer[match.end(2) :]
+                        buffer = buffer[next_start:]
                         sentence = clean_for_tts(raw_sentence)
                         if sentence:
                             if sentence[-1] not in ".!?":
@@ -266,23 +446,31 @@ class LLMService:
                             yielded_any = True
                             yield sentence
 
-                tail = clean_for_tts(buffer)
-                if tail:
-                    if tail[-1] not in ".!?":
-                        tail += "."
-                    yielded_any = True
-                    yield tail
+                if not in_think:
+                    tail = clean_for_tts(buffer)
+                    if tail:
+                        if tail[-1] not in ".!?":
+                            tail += "."
+                        yielded_any = True
+                        yield tail
                 return
             except Exception as exc:
                 should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)
                 if not yielded_any and idx + 1 < len(candidates) and should_fallback:
                     logger.warning(
-                        "LLM stream model %s unavailable (%s); falling back to %s",
+                        "LLM stream model %s unavailable (%s: %s); falling back to %s",
                         candidate_model,
                         type(exc).__name__,
+                        str(exc)[:180],
                         candidates[idx + 1][2],
                     )
                     continue
+                logger.warning(
+                    "LLM stream failed on %s: %s: %s",
+                    candidate_model,
+                    type(exc).__name__,
+                    str(exc)[:180],
+                )
                 raise
 
 

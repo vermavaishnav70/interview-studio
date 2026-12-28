@@ -14,6 +14,15 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     database_path: str = "interview_platform.db"
+    db_busy_timeout_ms: int = 5000
+    log_level: str = "INFO"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    max_upload_size_mb: int = 10
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     # Voice Gateway settings (see CONNECTING_AGENTS.md)
     voice_gateway_http_url: str = "http://127.0.0.1:7860"

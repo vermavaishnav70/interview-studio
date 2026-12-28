@@ -142,3 +142,196 @@ def test_gsk_key_in_openai_api_key_autoroutes_to_groq(
     assert candidates == [
         ("gsk_test123", "https://api.groq.com/openai/v1", "openai/gpt-oss-20b")
     ]
+
+
+@pytest.mark.asyncio
+async def test_complete_json_parses_fenced_json_and_falls_back_on_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
+    monkeypatch.setattr(settings, "gemini_model", "gemini-3.1-flash-lite-preview")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "groq_fallback_model", "qwen/qwen3.8-27b")
+
+    svc = LLMService()
+    tried: list[str] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            model = kwargs["model"]
+            tried.append(model)
+            if model == "gemini-3.1-flash-lite-preview":
+                return _json_resp("not valid json at all")
+            return _json_resp('```json\n{"ok": true}\n```')
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+    )
+
+    result = await svc.complete_json("Return JSON.", "Test")
+    assert result == {"ok": True}
+    assert tried == ["gemini-3.1-flash-lite-preview", "gemini-3-flash-preview"]
+
+
+def test_split_into_sentences_preserves_abbreviations_decimals_and_dotted_tech() -> None:
+    from backend.services.llm_client import split_into_sentences
+
+    text = (
+        "In Node.js apps we use e.g. Redis vs. Memcached to cut p95 latency by 1.5x. "
+        "How does asyncio.Queue handle backpressure?"
+    )
+    sentences = split_into_sentences(text)
+    assert sentences == [
+        "In Node.js apps we use e.g. Redis vs. Memcached to cut p95 latency by 1.5x.",
+        "How does asyncio.Queue handle backpressure?",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_sentences_strips_think_blocks_and_skips_abbreviations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "qwen/qwen3.8-27b")
+
+    svc = LLMService()
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            return _stream_chunks(
+                [
+                    "<thi",
+                    "nk>Internal chain of thought about Redis.</think>",
+                    "Using e.g. Redis in Node.js cut p95 by 1.5x. ",
+                    "What happens if Redis fails over?",
+                ]
+            )
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+    )
+
+    sentences = [
+        s
+        async for s in svc.stream_sentences(
+            "You are Marcus.", [{"role": "user", "content": "We used Redis."}]
+        )
+    ]
+    assert sentences == [
+        "Using e.g. Redis in Node.js cut p95 by 1.5x.",
+        "What happens if Redis fails over?",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_complete_json_strips_think_tags_and_retries_without_response_format_on_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "qwen/qwen3.8-27b")
+
+    svc = LLMService()
+    seen_response_formats: list[Any] = []
+
+    class _BadFormatError(Exception):
+        def __init__(self) -> None:
+            super().__init__("400 response_format json_object not supported")
+            self.status_code = 400
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            seen_response_formats.append(kwargs.get("response_format"))
+            if "response_format" in kwargs:
+                raise _BadFormatError()
+            return _json_resp('<think>reasoning...</think>{"technical": 4, "ok": true}')
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+    )
+
+    result = await svc.complete_json("Grade this.", "Answer text")
+    assert result == {"technical": 4, "ok": True}
+    assert seen_response_formats == [{"type": "json_object"}, None]
+
+
+@pytest.mark.asyncio
+async def test_stream_sentences_logs_warning_on_final_candidate_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_fake_groq_key")
+    monkeypatch.setattr(settings, "groq_model", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "groq_fallback_model", "openai/gpt-oss-20b")
+
+    svc = LLMService()
+
+    class _AlwaysFailCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            raise _FakeRateLimitError("429 exhausted")
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_AlwaysFailCompletions())),
+    )
+
+    with caplog.at_level("WARNING", logger="backend.services.llm_client"):
+        with pytest.raises(_FakeRateLimitError):
+            async for _ in svc.stream_sentences(
+                "You are Marcus.", [{"role": "user", "content": "Hello"}]
+            ):
+                pass
+    assert any("LLM stream failed on openai/gpt-oss-20b" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_gemini_sets_reasoning_effort_none_and_retries_if_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
+    monkeypatch.setattr(settings, "gemini_model", "gemini-3.1-flash-lite-preview")
+    monkeypatch.setattr(settings, "groq_api_key", "")
+
+    svc = LLMService()
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _RejectReasoningOnce:
+        async def create(self, **kwargs: Any) -> Any:
+            seen_kwargs.append(dict(kwargs))
+            if "reasoning_effort" in kwargs:
+                err = Exception("400 reasoning_effort not supported on this model")
+                err.status_code = 400  # type: ignore[attr-defined]
+                raise err
+            return _stream_chunks(["Clean reply without truncation."])
+
+    monkeypatch.setattr(
+        svc,
+        "_client_for",
+        lambda _k, _b: SimpleNamespace(chat=SimpleNamespace(completions=_RejectReasoningOnce())),
+    )
+
+    sentences = [
+        s
+        async for s in svc.stream_sentences(
+            "You are Marcus.", [{"role": "user", "content": "We used Redis."}]
+        )
+    ]
+    assert sentences == ["Clean reply without truncation."]
+    assert seen_kwargs[0].get("reasoning_effort") == "none"
+    assert "reasoning_effort" not in seen_kwargs[1]
+    assert "max_tokens" not in seen_kwargs[0]
+
