@@ -7,6 +7,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 from openai import AsyncOpenAI
+from opentelemetry.trace import StatusCode
 
 from backend.config import settings
 from backend.telemetry import get_tracer, record_llm_call, record_llm_failover
@@ -356,6 +357,7 @@ class LLMService:
                     duration_ms = (time.perf_counter() - t0) * 1000.0
                     span.set_attribute("llm.status", "error")
                     span.set_attribute("error.type", type(exc).__name__)
+                    span.set_status(StatusCode.ERROR, str(exc)[:180])
                     span.record_exception(exc)
                     record_llm_call(candidate_model, "complete_json", duration_ms, "error")
                     should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)
@@ -517,6 +519,7 @@ class LLMService:
                 duration_ms = (time.perf_counter() - t0) * 1000.0
                 span.set_attribute("llm.status", "error")
                 span.set_attribute("error.type", type(exc).__name__)
+                span.set_status(StatusCode.ERROR, str(exc)[:180])
                 span.record_exception(exc)
                 record_llm_call(candidate_model, "stream_sentences", duration_ms, "error")
                 should_fallback = self._record_failure_cooldown(base_url, candidate_model, exc)

@@ -71,7 +71,8 @@ class JsonLogFormatter(logging.Formatter):
 
 def configure_logging(log_level: str, log_format: str) -> None:
     """Configure root logger cleanly without duplicating handlers."""
-    level = getattr(logging, (log_level or "INFO").upper(), logging.INFO)
+    raw_level = getattr(logging, (log_level or "INFO").upper(), logging.INFO)
+    level = raw_level if isinstance(raw_level, int) else logging.INFO
     root = logging.getLogger()
     root.setLevel(level)
 

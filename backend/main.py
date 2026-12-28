@@ -61,7 +61,6 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(title="Interview Studio API", version="1.0.0", lifespan=lifespan)
-setup_telemetry(app, settings)
 
 _cors_origins = settings.cors_origins_list
 app.add_middleware(
@@ -139,6 +138,9 @@ async def request_logging_middleware(request: Request, call_next):
         return response
     finally:
         reset_request_id(req_token)
+
+
+setup_telemetry(app, settings)
 
 
 @app.exception_handler(Exception)
