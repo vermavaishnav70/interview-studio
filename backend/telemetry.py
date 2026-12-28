@@ -136,6 +136,21 @@ def get_tracer(name: str = "interview-studio") -> trace.Tracer:
     return trace.get_tracer(name)
 
 
+def parse_otlp_headers(raw_headers: str) -> dict[str, str]:
+    """Parse comma-separated OTLP `key=value` headers (e.g. Axiom / Grafana Cloud)."""
+    parsed: dict[str, str] = {}
+    for pair in (raw_headers or "").split(","):
+        item = pair.strip()
+        if not item or "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key:
+            parsed[key] = value
+    return parsed
+
+
 def setup_telemetry(app: FastAPI, settings: Any) -> None:
     """
     Initialize OpenTelemetry tracing, metrics, and FastAPI instrumentation.
@@ -148,6 +163,7 @@ def setup_telemetry(app: FastAPI, settings: Any) -> None:
 
     service_name = getattr(settings, "otel_service_name", "interview-studio-api")
     endpoint = (getattr(settings, "otel_exporter_otlp_endpoint", "") or "").strip()
+    headers = parse_otlp_headers(getattr(settings, "otel_exporter_otlp_headers", "") or "")
     resource = Resource.create({"service.name": service_name})
 
     tracer_provider = SDKTracerProvider(resource=resource)
@@ -160,12 +176,15 @@ def setup_telemetry(app: FastAPI, settings: Any) -> None:
         base = endpoint.rstrip("/")
         traces_endpoint = base if base.endswith("/v1/traces") else f"{base}/v1/traces"
         metrics_endpoint = base if base.endswith("/v1/metrics") else f"{base}/v1/metrics"
+        exporter_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
 
         tracer_provider.add_span_processor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_endpoint))
+            BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_endpoint, **exporter_kwargs))
         )
         metric_readers.append(
-            PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=metrics_endpoint))
+            PeriodicExportingMetricReader(
+                OTLPMetricExporter(endpoint=metrics_endpoint, **exporter_kwargs)
+            )
         )
 
     meter_provider = SDKMeterProvider(resource=resource, metric_readers=metric_readers)

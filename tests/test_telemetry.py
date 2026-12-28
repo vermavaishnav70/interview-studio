@@ -244,3 +244,14 @@ async def test_llm_service_records_metrics_and_failover(monkeypatch):
     finally:
         provider.shutdown()
         telemetry.configure_instruments()
+
+
+def test_parse_otlp_headers_for_axiom_and_grafana():
+    raw = "Authorization=Bearer xaat-abc123==, X-Axiom-Dataset=interview-studio, invalid_entry, "
+    parsed = telemetry.parse_otlp_headers(raw)
+    assert parsed == {
+        "Authorization": "Bearer xaat-abc123==",
+        "X-Axiom-Dataset": "interview-studio",
+    }
+    assert telemetry.parse_otlp_headers("") == {}
+
