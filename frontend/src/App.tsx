@@ -215,12 +215,17 @@ export default function App() {
       return
     }
     let active = true
-    supabase.auth.getSession().then(({ data }) => {
-      if (!active) return
-      authAccessToken = data.session?.access_token ?? null
-      setAuthSession(data.session ?? null)
-      setAuthReady(true)
-    })
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return
+        authAccessToken = data.session?.access_token ?? null
+        setAuthSession(data.session ?? null)
+        setAuthReady(true)
+      })
+      .catch(() => {
+        if (active) setAuthReady(true)
+      })
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
@@ -275,8 +280,9 @@ export default function App() {
   }, [role, roleLevel, jd, resumeText])
 
   // Restore saved interview session on mount
+  const authUserId = authSession?.user?.id ?? null
   useEffect(() => {
-    if (!authReady || (isSupabaseConfigured && !authSession)) return
+    if (!authReady || (isSupabaseConfigured && !authUserId)) return
     const savedInterviewId = localStorage.getItem('interview-session-id')
     if (!savedInterviewId) return
     api<Interview>(`/api/interviews/${savedInterviewId}`)
@@ -286,7 +292,7 @@ export default function App() {
         setView(next.status === 'completed' ? 'report' : 'interview')
       })
       .catch(() => localStorage.removeItem('interview-session-id'))
-  }, [authReady, authSession])
+  }, [authReady, authUserId])
 
   useEffect(() => {
     if (interview?.id && interview.status !== 'completed') {

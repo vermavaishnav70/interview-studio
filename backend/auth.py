@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from functools import lru_cache
 from typing import Any
 
@@ -30,7 +31,7 @@ DEV_LOCAL_USER = AuthenticatedUser(
 
 @lru_cache(maxsize=8)
 def _get_jwks_client(jwks_url: str) -> jwt.PyJWKClient:
-    return jwt.PyJWKClient(jwks_url)
+    return jwt.PyJWKClient(jwks_url, timeout=5)
 
 
 def _decode_jwt_payload(token: str) -> dict[str, Any]:
@@ -45,11 +46,12 @@ def _decode_jwt_payload(token: str) -> dict[str, Any]:
 
     alg = str(header.get("alg") or "")
     audience = settings.supabase_jwt_audience.strip() or None
-    decode_kwargs: dict[str, Any] = {}
+    decode_options: dict[str, Any] = {"require": ["exp"]}
+    decode_kwargs: dict[str, Any] = {"options": decode_options}
     if audience:
         decode_kwargs["audience"] = audience
     else:
-        decode_kwargs["options"] = {"verify_aud": False}
+        decode_options["verify_aud"] = False
 
     try:
         if alg == "HS256" and settings.supabase_jwt_secret.strip():
@@ -59,7 +61,7 @@ def _decode_jwt_payload(token: str) -> dict[str, Any]:
                 algorithms=["HS256"],
                 **decode_kwargs,
             )
-        elif settings.supabase_url.strip():
+        elif alg in {"RS256", "ES256"} and settings.supabase_url.strip():
             jwks_url = f"{settings.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
             signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
             payload = jwt.decode(
@@ -130,7 +132,7 @@ def verify_supabase_token(token: str) -> AuthenticatedUser:
     )
 
 
-async def get_current_user(
+def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> AuthenticatedUser:
     if not settings.auth_enabled:
@@ -152,7 +154,7 @@ async def require_admin(
     return user
 
 
-def authenticate_websocket(websocket: WebSocket) -> AuthenticatedUser:
+async def authenticate_websocket(websocket: WebSocket) -> AuthenticatedUser:
     if not settings.auth_enabled:
         return DEV_LOCAL_USER
 
@@ -168,4 +170,4 @@ def authenticate_websocket(websocket: WebSocket) -> AuthenticatedUser:
             detail="Missing authentication token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return verify_supabase_token(token)
+    return await asyncio.to_thread(verify_supabase_token, token)

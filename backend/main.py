@@ -399,7 +399,7 @@ async def get_report(
 @app.websocket("/api/interviews/{interview_id}/events")
 async def interview_events(websocket: WebSocket, interview_id: str) -> None:
     try:
-        user = authenticate_websocket(websocket)
+        user = await authenticate_websocket(websocket)
     except HTTPException:
         await websocket.close(code=4401)
         return

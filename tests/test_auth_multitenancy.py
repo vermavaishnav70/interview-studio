@@ -61,6 +61,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "supabase_jwt_audience", "authenticated")
     monkeypatch.setattr(settings, "supabase_url", "")
     monkeypatch.setattr(settings, "admin_user_ids", "")
+    monkeypatch.setattr(settings, "voice_gateway_agent_key", settings.voice_gateway_agent_key)
     monkeypatch.setattr(type(llm_service), "is_configured", property(lambda self: False))
     store.db_path = str(tmp_path / "auth_test.db")
     store._profiles.clear()
@@ -108,6 +109,11 @@ def test_auth_enabled_rejects_missing_expired_and_invalid_tokens(isolated_env, m
         TEST_JWT_SECRET,
         algorithm="HS256",
     )
+    no_exp_token = jwt.encode(
+        {"sub": "user-a", "email": "a@example.com", "aud": "authenticated"},
+        TEST_JWT_SECRET,
+        algorithm="HS256",
+    )
 
     with TestClient(app) as client:
         # Public probes stay accessible
@@ -132,6 +138,7 @@ def test_auth_enabled_rejects_missing_expired_and_invalid_tokens(isolated_env, m
             wrong_secret_token,
             wrong_aud_token,
             no_sub_token,
+            no_exp_token,
             "not-a-jwt",
         ):
             resp = client.get("/api/auth/me", headers=_auth_header(bad_token))
