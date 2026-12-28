@@ -129,12 +129,21 @@ _WAIT_EXACT = {
 _REPEAT_CLARIFY_RE = re.compile(
     r"\b("
     r"repeat\s+(?:the\s+question|that|it|please)|"
-    r"(?:can|could)\s+you\s+(?:repeat|rephrase|clarify)|"
-    r"say\s+that\s+again|come\s+again|what\s+was\s+the\s+question|"
+    r"(?:can|could)\s+you\s+(?:repeat|rephrase)|"
+    r"say\s+that\s+again|come\s+again|what\s+(?:was|is|are)\s+the\s+questions?|"
     r"didn'?t\s+(?:catch|hear)\s+(?:that|the\s+question|you)|"
-    r"what\s+do\s+you\s+mean(?:\s+by)?|pardon(?:\s+me)?|"
-    r"rephrase\s+the\s+question|kya\s+matlab"
+    r"pardon(?:\s+me)?|rephrase\s+the\s+question"
     r")\b",
+    re.I,
+)
+
+_CONCEPT_CLARIFY_RE = re.compile(
+    r"(?:\b("
+    r"(?:can|could)\s+you\s+clarify|"
+    r"what\s+do\s+you\s+mean(?:\s+by)?|"
+    r"(?:i'?m\s+)?(?:not\s+able\s+to|don'?t|didn'?t)\s+understand|"
+    r"kya\s+matlab"
+    r")|^what\s+(?:is|are)\s+(?:a\s+|an\s+|the\s+)?[a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*){0,3}[?.!]?$)",
     re.I,
 )
 
@@ -150,7 +159,9 @@ _REPEAT_NOTICE_RE = re.compile(
     r"\b("
     r"(?:it'?s|that'?s|this\s+is)\s+a\s+repeat\s+question|"
     r"you\s+already\s+asked\s+(?:that|this)|"
-    r"same\s+question\s+again"
+    r"(?:same|the\s+same)\s+questions?\s+(?:again|repeating)|"
+    r"again,?\s+same\s+question|"
+    r"questions?\s+repeating\s+again"
     r")\b",
     re.I,
 )
@@ -161,6 +172,8 @@ _META_RE = re.compile(
     r"are\s+you\s+(?:an?\s+)?(?:ai|bot|robot|human|gpt|gemini|claude|llm)|"
     r"who\s+(?:made|built|created)\s+you|"
     r"what\s+(?:version|round)\s+is\s+this|"
+    r"(?:is\s+this|all\s+this\s+is|are\s+(?:these|the\s+questions))\s+hardcoded|"
+    r"where\s+(?:are|do)\s+(?:the\s+)?logs|logs\s+kahan|"
     r"how\s+(?:many\s+questions\s+are\s+left|does\s+this\s+(?:work|interview\s+work)|do\s+you\s+score)"
     r")\b",
     re.I,
@@ -205,7 +218,9 @@ _SKIP_EXACT = {
 _DONT_KNOW_RE = re.compile(
     r"\b("
     r"idk|i\s+don'?t\s+know|don'?t\s+know|no\s+idea|not\s+sure(?:\s+about\s+that)?|"
-    r"i\s+have\s+no\s+idea|i\s+did\s+not|i\s+haven'?t\s+(?:done|worked\s+on|used)\s+that|"
+    r"i\s+have\s+no\s+idea|i\s+did\s+not\s+(?:know|do\s+that|work\s+on\s+that|implement\s+that|build\s+that)|"
+    r"i\s+haven'?t\s+(?:done|worked\s+on|used)\s+that|"
+    r"(?:i\s+)?(?:can'?t|cannot|unable\s+to)\s+answer(?:\s+that(?:\s+question)?)?|"
     r"can'?t\s+remember|drawing\s+a\s+blank|give\s+me\s+a\s+hint|need\s+a\s+hint"
     r")\b",
     re.I,
@@ -257,7 +272,7 @@ _NON_ANSWER_EXACT = {
 }
 
 _GREETING_ONLY_RE = re.compile(
-    r"^(?:hi|hello|hey)(?:\s+(?:there|marcus|sarah|elena|i'?m\s+\w+|my\s+name\s+is\s+\w+))?$",
+    r"^(?:hi|hello|hey)(?:\s+(?:hi|hello|hey))*(?:\s+(?:there|marcus|sarah|elena|i'?m\s+\w+|my\s+name\s+is\s+\w+))?$",
     re.I,
 )
 
@@ -380,6 +395,12 @@ def classify_turn(text: str) -> GuardrailDecision:
             sub_type="role_question",
             reason="Candidate asked a question about the role or team.",
         )
+    if word_count <= 18 and _CONCEPT_CLARIFY_RE.search(raw):
+        return GuardrailDecision(
+            intent="clarification",
+            sub_type="clarify_concept",
+            reason="Candidate asked to clarify a term or part of the current question.",
+        )
 
     # 7. Cut-off fragments / greetings-only (do NOT score or praise; ask to finish)
     if _GREETING_ONLY_RE.match(norm):
@@ -401,8 +422,14 @@ def classify_turn(text: str) -> GuardrailDecision:
             reason="Utterance appears cut off mid-question.",
         )
 
-    # General direct candidate question (after fragment check so "Can you" is a fragment, not a full question)
-    if word_count <= 18 and (raw.endswith("?") or (word_count >= 4 and _GENERAL_QUESTION_START_RE.match(norm))):
+    # General direct candidate question (after fragment check so "Can you" is a fragment, not a full question).
+    # Do not hijack a substantive multi-sentence answer that ends with a check-in like "Does that make sense?".
+    has_prior_statement = bool(re.search(r"[.!]\s+\S", raw))
+    if (
+        word_count <= 18
+        and not has_prior_statement
+        and (raw.endswith("?") or (word_count >= 4 and _GENERAL_QUESTION_START_RE.match(norm)))
+    ):
         return GuardrailDecision(
             intent="candidate_question",
             sub_type="general_question",

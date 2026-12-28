@@ -503,3 +503,288 @@ async def test_voice_gateway_interruption_truncates_in_place_without_duplicate(
     assert interviewer_turns_after[-1].text == "If traffic spiked"
     assert interviewer_turns_after[-1].heard_text == "If traffic spiked"
     assert interviewer_turns_after[-1].interrupted is True
+
+
+@pytest.mark.asyncio
+async def test_concept_clarification_repeat_notice_and_greeting_stripping(monkeypatch) -> None:
+    """Clarifying a concept, noticing repeats, repeated greetings, and 'can't answer' work cleanly."""
+    from backend.services.llm_client import llm_service
+
+    monkeypatch.setattr(type(llm_service), "is_configured", property(lambda self: False))
+    session = _make_session()
+
+    # Opening current_question strips the leading greeting
+    assert not session.current_question.lower().startswith("hi alex")
+
+    # Concept clarification does not defer to end of interview
+    dec = classify_turn("What is routing deadlock?")
+    assert dec.intent == "clarification"
+    assert dec.sub_type == "clarify_concept"
+    reply = " ".join(await _collect_reply(session, "What is routing deadlock?"))
+    assert "save general questions for the end" not in reply.lower()
+    assert "hi alex" not in reply.lower()
+
+    # Plural repeat notice switches to a fresh question
+    dec_rep = classify_turn("Same questions again and again you are asking.")
+    assert dec_rep.intent == "clarification"
+    assert dec_rep.sub_type == "repeat_notice"
+
+    # Repeated greetings & "I can't answer"
+    assert classify_turn("Hello hello hello").intent == "fragment"
+    assert classify_turn("I can't answer that question.").intent == "dont_know"
+
+
+def test_interruption_does_not_overwrite_previous_interviewer_turn_after_candidate_turn() -> None:
+    from backend.models import InterviewTurn
+    from backend.services.interview_orchestrator import record_interruption_on_session
+
+    session = _make_session()
+    opening_text = session.turns[0].text
+    session.turns.append(
+        InterviewTurn(
+            turn_id="cand-1",
+            speaker="candidate",
+            round_type="technical",
+            text="Some partial answer",
+        )
+    )
+    updated = record_interruption_on_session(session, "Interrupted snippet")
+    assert updated is None
+    assert session.turns[0].text == opening_text
+    assert session.turns[0].interrupted is False
+
+
+def test_delivery_analyzer_detects_non_word_skills() -> None:
+    from backend.services.delivery_analyzer import analyze_candidate_delivery
+
+    metrics = analyze_candidate_delivery(
+        "I optimized our C++ engine and CI/CD pipeline with C# bindings.",
+        ["C++", "C#", "CI/CD", "Python"],
+    )
+    assert set(metrics.technical_terms_used) == {"C++", "C#", "CI/CD"}
+
+
+@pytest.mark.asyncio
+async def test_report_generator_tolerates_null_llm_dimensions(monkeypatch) -> None:
+    from backend.services.llm_client import llm_service
+
+    monkeypatch.setattr(type(llm_service), "is_configured", property(lambda self: True))
+
+    async def _fake_complete_json(*args, **kwargs):
+        return {
+            "executive_summary": "Solid session.",
+            "technical_knowledge": None,
+            "communication_skills": None,
+            "problem_solving": "unexpected string",
+            "confidence_and_delivery": None,
+        }
+
+    monkeypatch.setattr(llm_service, "complete_json", _fake_complete_json)
+    session = _make_session()
+    # Disable LLM streaming for the turn itself by patching stream_sentences
+    async def _fake_stream(*args, **kwargs):
+        yield "Good point. How did you test failover?"
+
+    monkeypatch.setattr(llm_service, "stream_sentences", _fake_stream)
+    await _collect_reply(
+        session,
+        "First I built the Realtime Payments Ledger in Python and Redis to cut p95 latency by 45%.",
+    )
+    report = await generate_assessment_report(session)
+    assert report.overall_score > 0
+    assert report.executive_summary == "Solid session."
+    assert report.technical_knowledge.summary
+
+
+
+def test_turn_guard_concept_without_question_mark_and_meta_hardcoded() -> None:
+    assert classify_turn("What is routing deadlock").intent == "clarification"
+    assert classify_turn("What is routing deadlock.").sub_type == "clarify_concept"
+    assert classify_turn("All this is hardcoded?").intent == "meta"
+    assert classify_turn("Logs kahan pe aate hain iske?").intent == "meta"
+
+
+@pytest.mark.asyncio
+async def test_voice_gateway_sends_session_ended_before_slow_report(tmp_path, monkeypatch) -> None:
+    store.db_path = str(tmp_path / "test_end_fast.db")
+    await store.init()
+    session = _make_session()
+    gateway_id = "gw-sess-fast-end"
+    session.gateway_session_id = gateway_id
+    await store.save_session(session)
+
+    # Simulate a slow LLM report generator so we verify session.ended is sent BEFORE it finishes
+    import backend.voice_gateway_client.client as client_mod
+
+    report_started = asyncio.Event()
+    release_report = asyncio.Event()
+
+    async def _slow_report(sess):
+        report_started.set()
+        await release_report.wait()
+        return await generate_assessment_report(sess)
+
+    monkeypatch.setattr(client_mod, "generate_assessment_report", _slow_report)
+
+    fake_ws = _FakeWebSocket()
+    gw_agent = VoiceGatewayAgent()
+    gw_agent._connection = fake_ws
+
+    await gw_agent._process_final(session, gateway_id, "turn-fast-end", "end the interview")
+    # session.ended must already be sent BEFORE the background report is allowed to complete
+    event_types = [f["type"] for f in fake_ws.sent]
+    assert "session.ended" in event_types
+    assert session.report is None
+    # User interruption arriving after completion must not break or cancel report persistence
+    await gw_agent._handle({
+        "type": "user.interrupted",
+        "session_id": gateway_id,
+        "turn_id": "turn-fast-end",
+        "heard_text": "Understood",
+    })
+    await asyncio.wait_for(report_started.wait(), timeout=2.0)
+    release_report.set()
+    if gw_agent._bg_tasks:
+        await asyncio.gather(*list(gw_agent._bg_tasks))
+    assert session.report is not None
+
+
+# --- 5. AI Interviewer Intelligence, Hybrid Evaluation & Report Coaching Tests ---
+
+
+def test_turn_guard_does_not_misclassify_valid_technical_answers() -> None:
+    # "I did not use X, I used Y" must NOT be classified as dont_know
+    res1 = classify_turn("I did not use Redis there, I used PostgreSQL advisory locks instead.")
+    assert res1.intent == "valid_answer"
+
+    # Multi-sentence technical answer ending with a polite check-in must NOT be candidate_question
+    res2 = classify_turn("I used Redis streams with consumer groups for backpressure. Does that make sense?")
+    assert res2.intent == "valid_answer"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_llm_eval_catches_inaccurate_buzzword_answer_and_guides_challenge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.services.llm_client import llm_service
+
+    monkeypatch.setattr(type(llm_service), "is_configured", property(lambda self: True))
+
+    captured_prompts: list[str] = []
+
+    async def _fake_complete_json(system_prompt, user_prompt, **kwargs):
+        return {
+            "relevance": 3,
+            "technical": 4,  # even if LLM over-scores, inaccurate cap must clamp technical <= 2
+            "communication": 3,
+            "problem_solving": 3,
+            "confidence": 4,
+            "technical_accuracy": "inaccurate",
+            "key_signal": "Confused HTTP GET idempotency with safe state mutation.",
+            "probe_angle": "Challenge why mutating ledger state over cached HTTP GET causes replay and caching bugs.",
+        }
+
+    async def _fake_stream(system_prompt, messages, **kwargs):
+        captured_prompts.append(system_prompt)
+        yield "Wait, mutating ledger balances over HTTP GET can be cached or retried unexpectedly."
+        yield "How would you make balance mutations safe against duplicate requests?"
+
+    monkeypatch.setattr(llm_service, "complete_json", _fake_complete_json)
+    monkeypatch.setattr(llm_service, "stream_sentences", _fake_stream)
+
+    session = _make_session()
+    reply = " ".join(
+        await _collect_reply(
+            session,
+            "First I used Python FastAPI and PostgreSQL with HTTP GET to mutate ledger balances because CDN caching reduces latency by 50%.",
+        )
+    )
+
+    cand_turn = [t for t in session.turns if t.speaker == "candidate"][-1]
+    assert cand_turn.technical_accuracy == "inaccurate"
+    assert cand_turn.rubric_score is not None and cand_turn.rubric_score <= 2
+    assert cand_turn.quick_eval is not None and cand_turn.quick_eval["technical"] <= 40
+    assert "HTTP GET" in cand_turn.probe_angle
+
+    # Interviewer should trigger a challenge and receive full rich context + probe_angle
+    interviewer_turn = [t for t in session.turns if t.speaker == "interviewer"][-1]
+    assert interviewer_turn.adaptation_type == "challenge"
+    assert captured_prompts
+    assert "Realtime Payments Ledger" in captured_prompts[0]
+    assert "Acme Cloud" in captured_prompts[0]
+    assert "Challenge why mutating ledger state" in captured_prompts[0]
+    assert "HTTP GET" in reply
+
+
+@pytest.mark.asyncio
+async def test_hybrid_llm_eval_rewards_concise_precise_answer_and_report_uses_llm_question_reviews(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.services.llm_client import llm_service
+
+    monkeypatch.setattr(type(llm_service), "is_configured", property(lambda self: True))
+
+    async def _fake_complete_json(system_prompt, user_prompt, **kwargs):
+        if "grading one spoken technical interview answer" in system_prompt.lower():
+            return {
+                "relevance": 5,
+                "technical": 5,
+                "communication": 4,
+                "problem_solving": 5,
+                "confidence": 5,
+                "technical_accuracy": "accurate",
+                "key_signal": "Correctly contrasted optimistic locking with SELECT FOR UPDATE under hot-key contention.",
+                "probe_angle": "Probe retry backoff and starvation when hot-key conflict rates spike.",
+            }
+        return {
+            "executive_summary": "Demonstrated sharp concurrency intuition on PostgreSQL ledger locking.",
+            "communication_vs_knowledge_insight": "Concise, high-signal technical answers with clear trade-off framing.",
+            "technical_knowledge": {
+                "summary": "Accurately applied optimistic concurrency control to avoid row-lock bottlenecks.",
+                "strengths": ["Named version-column optimistic locking vs SELECT FOR UPDATE."],
+                "gaps": ["Did not quantify retry storm rate under peak contention."],
+                "evidence": ["Chose optimistic locking with a version column over SELECT FOR UPDATE."],
+            },
+            "question_reviews": [
+                {
+                    "question_index": 0,
+                    "what_worked": "Precisely contrasted optimistic locking with SELECT FOR UPDATE for hot keys.",
+                    "how_to_improve": "Quantify conflict retry rates and explain your backoff cap.",
+                }
+            ],
+        }
+
+    async def _fake_stream(system_prompt, messages, **kwargs):
+        yield "Optimistic locking avoids row locks, though hot keys can still cause retry storms."
+        yield "How did you bound retries when conflicts spiked?"
+
+    monkeypatch.setattr(llm_service, "complete_json", _fake_complete_json)
+    monkeypatch.setattr(llm_service, "stream_sentences", _fake_stream)
+
+    session = _make_session()
+    await _collect_reply(
+        session,
+        "I chose optimistic locking with a version column over SELECT FOR UPDATE to avoid PostgreSQL row-lock contention on hot keys.",
+    )
+    cand_turn = [t for t in session.turns if t.speaker == "candidate"][-1]
+    assert cand_turn.rubric_score == 5
+    assert cand_turn.quick_eval["technical"] == 100
+    assert cand_turn.technical_accuracy == "accurate"
+
+    # A 1-turn incomplete interview must be capped (never Strong Hire / 94/100)
+    one_turn_report = await generate_assessment_report(session)
+    assert one_turn_report.overall_score <= 68
+    assert one_turn_report.hiring_recommendation not in ("Strong Hire", "Hire")
+    assert one_turn_report.speaking_analytics["limited_evidence_capped"] == 1
+
+    # Answering a second substantive turn unlocks full Strong Hire scoring
+    await _collect_reply(
+        session,
+        "We capped retries at 3 with jittered exponential backoff and routed hot accounts through a partitioned queue to bound tail latency.",
+    )
+    report = await generate_assessment_report(session)
+    assert report.overall_score >= 85
+    assert report.hiring_recommendation == "Strong Hire"
+    assert report.question_reviews
+    assert "SELECT FOR UPDATE" in report.question_reviews[0].what_worked
+    assert "backoff" in report.question_reviews[0].how_to_improve
