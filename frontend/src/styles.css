@@ -400,7 +400,7 @@ button:disabled { cursor: not-allowed; }
 .auth-banner-error { border: 1px solid #fecaca; background: #fef2f2; color: #991b1b; }
 .auth-banner-info { border: 1px solid #bfdbfe; background: var(--sage-soft); color: var(--sage-dark); }
 .auth-form { display: block; }
-.auth-submit, .auth-google-btn { width: 100%; }
+.auth-submit, .auth-oauth-btn { width: 100%; }
 .auth-submit { margin-top: 18px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }

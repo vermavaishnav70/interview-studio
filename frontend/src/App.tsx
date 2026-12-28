@@ -762,19 +762,19 @@ export default function App() {
     }
   }
 
-  async function handleGoogleAuth() {
+  async function handleGithubAuth() {
     if (!supabase) return
     setAuthBusy(true)
     setAuthError('')
     setAuthNotice('')
     try {
       const { error: oauthError } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
+        provider: 'github',
         options: { redirectTo: window.location.origin },
       })
       if (oauthError) throw oauthError
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed')
+      setAuthError(err instanceof Error ? err.message : 'GitHub sign-in failed')
       setAuthBusy(false)
     }
   }
@@ -914,11 +914,11 @@ export default function App() {
 
           <button
             type="button"
-            className="button button-quiet auth-google-btn"
+            className="button button-quiet auth-oauth-btn"
             disabled={authBusy}
-            onClick={handleGoogleAuth}
+            onClick={handleGithubAuth}
           >
-            Continue with Google
+            Continue with GitHub
           </button>
         </div>
       </div>
