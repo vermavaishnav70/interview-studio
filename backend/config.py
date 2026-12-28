@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     otel_service_name: str = "interview-studio-api"
     otel_exporter_otlp_endpoint: str = ""
     otel_exporter_otlp_headers: str = ""
+    otel_exporter_otlp_metrics_headers: str = ""
 
     @property
     def cors_origins_list(self) -> list[str]:

@@ -164,6 +164,12 @@ def setup_telemetry(app: FastAPI, settings: Any) -> None:
     service_name = getattr(settings, "otel_service_name", "interview-studio-api")
     endpoint = (getattr(settings, "otel_exporter_otlp_endpoint", "") or "").strip()
     headers = parse_otlp_headers(getattr(settings, "otel_exporter_otlp_headers", "") or "")
+    metrics_headers_raw = (getattr(settings, "otel_exporter_otlp_metrics_headers", "") or "").strip()
+    metrics_headers = (
+        {**headers, **parse_otlp_headers(metrics_headers_raw)}
+        if metrics_headers_raw
+        else headers
+    )
     resource = Resource.create({"service.name": service_name})
 
     tracer_provider = SDKTracerProvider(resource=resource)
@@ -176,14 +182,17 @@ def setup_telemetry(app: FastAPI, settings: Any) -> None:
         base = endpoint.rstrip("/")
         traces_endpoint = base if base.endswith("/v1/traces") else f"{base}/v1/traces"
         metrics_endpoint = base if base.endswith("/v1/metrics") else f"{base}/v1/metrics"
-        exporter_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
+        trace_exporter_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
+        metric_exporter_kwargs: dict[str, Any] = (
+            {"headers": metrics_headers} if metrics_headers else {}
+        )
 
         tracer_provider.add_span_processor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_endpoint, **exporter_kwargs))
+            BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_endpoint, **trace_exporter_kwargs))
         )
         metric_readers.append(
             PeriodicExportingMetricReader(
-                OTLPMetricExporter(endpoint=metrics_endpoint, **exporter_kwargs)
+                OTLPMetricExporter(endpoint=metrics_endpoint, **metric_exporter_kwargs)
             )
         )
 
