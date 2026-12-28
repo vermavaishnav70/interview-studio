@@ -61,3 +61,42 @@ npx shadcn@latest init
 ```
 
 Then add `import tailwindcss from "@tailwindcss/vite"` to `vite.config.ts` and include `tailwindcss()` in its `plugins` array. Add `@import "tailwindcss";` after the font import at the top of `src/styles.css`. Keep the configured `@/components/ui` alias: shadcn's generated component imports rely on it.
+
+## Production Deployment
+
+See [`.env.example`](.env.example) for the full configuration surface. When `ENVIRONMENT=production`, startup validates that `DATABASE_URL` is non-SQLite, `CORS_ORIGINS` has no `*` wildcard, Voice Gateway dev keys are replaced (if `VOICE_GATEWAY_ENABLED=true`), and `SUPABASE_JWT_SECRET` or `SUPABASE_URL` is set (if `AUTH_ENABLED=true`).
+
+### 1. Supabase Auth & Admin RBAC
+- Backend: set `AUTH_ENABLED=true`, `SUPABASE_URL`, `SUPABASE_JWT_SECRET` (or rely on JWKS via `SUPABASE_URL`), `SUPABASE_JWT_AUDIENCE=authenticated`, and comma-separated `ADMIN_USER_IDS`.
+- Frontend: pass `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` at build time so the client attaches Supabase JWTs to REST and WebSocket calls.
+
+### 2. PostgreSQL & Alembic Migrations
+- Set `DATABASE_URL` to a PostgreSQL URL (`postgresql+asyncpg://...`, `postgresql://...`, or `postgres://...`).
+- Apply schema migrations before starting workers:
+  ```bash
+  alembic upgrade head
+  ```
+- Readiness and liveness probes are exposed at `/api/ready` (returns `503` if DB connectivity fails) and `/api/health`.
+
+### 3. Redis Pub/Sub, Rate Limiting & Transport Security
+- Set `REDIS_URL=redis://...` for multi-worker interview event pub/sub and distributed sliding-window rate limiting (`RATE_LIMIT_ENABLED`, `RATE_LIMIT_LLM_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`).
+- WebSocket concurrency caps are configured via `WS_MAX_CONNECTIONS_PER_USER` and `WS_MAX_CONNECTIONS_GLOBAL`.
+- Set `ENFORCE_HTTPS=true` (automatic when `ENVIRONMENT=production`) behind a TLS-terminating proxy forwarding `X-Forwarded-Proto: https`.
+
+### 4. OpenTelemetry & Structured Logging
+- Set `OTEL_ENABLED=true`, `OTEL_SERVICE_NAME`, and `OTEL_EXPORTER_OTLP_ENDPOINT` (OTLP/HTTP collector) to emit traces and request/LLM metrics.
+- Set `LOG_FORMAT=json` for structured JSON logs correlated with `request_id` and trace/span IDs.
+
+### 5. Docker Compose
+```bash
+cp .env.example .env
+# Edit .env with your LLM keys, Postgres password, and staging/production secrets
+docker compose up --build
+```
+- `postgres` (`postgres:16-alpine`) and `redis` (`redis:7-alpine`) start with health checks before `backend` (`Dockerfile.backend`), which runs `alembic upgrade head` and `uvicorn` as non-root `appuser`.
+- `frontend` (`frontend/Dockerfile` + `frontend/nginx.conf`) builds with `VITE_API_URL=""` by default and serves the SPA on `http://localhost:8080`, reverse-proxying `/api/` (REST and WebSockets) to `backend:8000` with security headers.
+
+### 6. Continuous Integration
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes to `main` and on pull requests:
+  - **backend**: Python 3.12, `pytest -v`, and `alembic -x url=sqlite+aiosqlite:///... upgrade head`.
+  - **frontend**: Node 22, `npm ci`, and `npm run build` (`tsc -b && vite build`).

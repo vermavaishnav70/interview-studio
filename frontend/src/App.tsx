@@ -28,7 +28,7 @@ import {
 import { Orb } from '@/components/ui/thinking-orbs'
 import { isSupabaseConfigured, supabase } from './lib/supabase'
 
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+const API = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').trim().replace(/\/+$/, '')
 let authAccessToken: string | null = null
 
 type Profile = {
@@ -342,7 +342,10 @@ export default function App() {
 
     const connect = () => {
       if (closed) return
-      const wsBase = `${API.replace(/^http/, 'ws')}/api/interviews/${interviewId}/events`
+      const wsOrigin = API
+        ? API.replace(/^http/, 'ws')
+        : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`
+      const wsBase = `${wsOrigin}/api/interviews/${interviewId}/events`
       const wsUrl = authAccessToken ? `${wsBase}?token=${encodeURIComponent(authAccessToken)}` : wsBase
       const socket = new WebSocket(wsUrl)
       ws = socket
