@@ -8,13 +8,14 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.auth import AuthenticatedUser, authenticate_websocket, get_current_user, require_admin
 from backend.config import settings
-from backend.models import InterviewSession, RoleLevel
+from backend.models import CandidateProfile, InterviewSession, RoleLevel
 from backend.services.interview_orchestrator import build_default_rounds, build_opening_question, stream_interviewer_response
 from backend.services.llm_client import llm_service
 from backend.services.report_generator import generate_assessment_report
@@ -55,7 +56,7 @@ async def lifespan(application: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
-    await store.bus.close_all()
+    await store.close()
 
 
 app = FastAPI(title="Interview Studio API", version="1.0.0", lifespan=lifespan)
@@ -194,11 +195,33 @@ class VoiceOffer(BaseModel):
     session_id: str | None = None
 
 
-def _session(session_id: str) -> InterviewSession:
-    session = store.get_session(session_id)
-    if not session:
+def _can_access(owner_id: str, user: AuthenticatedUser) -> bool:
+    return user.is_admin or owner_id == user.user_id
+
+
+async def _owned_profile(profile_id: str, user: AuthenticatedUser) -> CandidateProfile:
+    profile = await store.aget_profile(profile_id)
+    if not profile or not _can_access(profile.user_id, user):
+        raise HTTPException(404, "Candidate profile not found")
+    return profile
+
+
+async def _owned_session(session_id: str, user: AuthenticatedUser) -> InterviewSession:
+    session = await store.aget_session(session_id)
+    if not session or not _can_access(session.user_id, user):
         raise HTTPException(404, "Interview session not found")
     return session
+
+
+@app.get("/api/auth/me")
+async def auth_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+    return {
+        "user_id": user.user_id,
+        "email": user.email,
+        "role": user.role,
+        "is_admin": user.is_admin,
+        "auth_enabled": settings.auth_enabled,
+    }
 
 
 @app.get("/api/health")
@@ -232,19 +255,24 @@ async def readiness() -> JSONResponse:
 
 
 @app.get("/api/profiles")
-async def list_profiles() -> list[dict[str, Any]]:
-    return [p.model_dump(mode="json") for p in store.list_profiles()]
+async def list_profiles(user: AuthenticatedUser = Depends(get_current_user)) -> list[dict[str, Any]]:
+    profiles = store.list_profiles(user_id=None if user.is_admin else user.user_id)
+    return [p.model_dump(mode="json") for p in profiles]
 
 
 @app.post("/api/profiles/analyze")
-async def analyze_text(body: AnalyzeText) -> dict[str, Any]:
+async def analyze_text(
+    body: AnalyzeText,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
     try:
         profile = await analyze_resume_and_jd(
             body.resume_text, body.target_role, body.job_description, role_level=body.role_level
         )
     except ResumeValidationError as exc:
         raise HTTPException(422, str(exc)) from exc
-    await store.save_profile(profile)
+    profile.user_id = user.user_id
+    await store.save_profile(profile, user_id=user.user_id)
     return profile.model_dump(mode="json")
 
 
@@ -254,6 +282,7 @@ async def upload_resume(
     target_role: str = Form("Software Engineer"),
     role_level: RoleLevel = Form("mid"),
     job_description: str = Form(""),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     filename = file.filename or "resume.txt"
     if not filename.lower().endswith((".pdf", ".docx", ".txt", ".md")):
@@ -276,58 +305,74 @@ async def upload_resume(
         )
     except ResumeValidationError as exc:
         raise HTTPException(422, str(exc)) from exc
-    await store.save_profile(profile)
+    profile.user_id = user.user_id
+    await store.save_profile(profile, user_id=user.user_id)
     return profile.model_dump(mode="json")
 
 
 @app.get("/api/profiles/{profile_id}")
-async def get_profile(profile_id: str) -> dict[str, Any]:
-    profile = store.get_profile(profile_id)
-    if not profile:
-        raise HTTPException(404, "Candidate profile not found")
+async def get_profile(
+    profile_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    profile = await _owned_profile(profile_id, user)
     return profile.model_dump(mode="json")
 
 
 @app.post("/api/interviews")
-async def create_interview(body: CreateSession) -> dict[str, Any]:
-    profile = store.get_profile(body.profile_id)
-    if not profile:
+async def create_interview(
+    body: CreateSession,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    profile = await store.aget_profile(body.profile_id)
+    if not profile or not _can_access(profile.user_id, user):
         raise HTTPException(404, "Analyze a resume before starting an interview")
     session = InterviewSession(
-        id=f"int-{uuid.uuid4().hex[:10]}", profile_id=profile.id, profile=profile,
+        id=f"int-{uuid.uuid4().hex[:10]}",
+        user_id=user.user_id,
+        profile_id=profile.id,
+        profile=profile,
         rounds=build_default_rounds(profile, body.questions_per_round),
     )
     opening = build_opening_question(session)
     session.turns.append(opening)
-    await store.save_session(session)
+    await store.save_session(session, user_id=user.user_id)
     await store.bus.publish(session.id, {"type": "interviewer.final", "text": opening.text, "turn": opening.model_dump(mode="json")})
     return session.model_dump(mode="json")
 
 
 @app.get("/api/interviews")
-async def list_interviews() -> list[dict[str, Any]]:
-    return [s.model_dump(mode="json", exclude={"profile"}) for s in store.list_sessions()]
+async def list_interviews(user: AuthenticatedUser = Depends(get_current_user)) -> list[dict[str, Any]]:
+    sessions = store.list_sessions(user_id=None if user.is_admin else user.user_id)
+    return [s.model_dump(mode="json", exclude={"profile"}) for s in sessions]
 
 
 @app.get("/api/interviews/{interview_id}")
-async def get_interview(interview_id: str) -> dict[str, Any]:
-    return _session(interview_id).model_dump(mode="json")
+async def get_interview(
+    interview_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    return (await _owned_session(interview_id, user)).model_dump(mode="json")
 
 
 @app.post("/api/interviews/{interview_id}/turn")
-async def candidate_turn(interview_id: str, body: CandidateAnswer) -> dict[str, Any]:
-    session = _session(interview_id)
+async def candidate_turn(
+    interview_id: str,
+    body: CandidateAnswer,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    session = await _owned_session(interview_id, user)
     async with store.get_session_lock(interview_id):
         if session.status == "completed":
             raise HTTPException(409, "This interview is complete")
         before = len(session.turns)
         async for _ in stream_interviewer_response(session, body.text.strip()):
             pass
-        await store.save_session(session)
+        await store.save_session(session, user_id=session.user_id)
         new_turns = session.turns[before:]
         if session.status == "completed":
             await generate_assessment_report(session)
-            await store.save_session(session)
+            await store.save_session(session, user_id=session.user_id)
         payload = {"type": "turn.completed", "turns": [t.model_dump(mode="json") for t in new_turns],
                    "session": session.model_dump(mode="json")}
     await store.bus.publish(interview_id, payload)
@@ -335,21 +380,31 @@ async def candidate_turn(interview_id: str, body: CandidateAnswer) -> dict[str, 
 
 
 @app.post("/api/interviews/{interview_id}/report")
-async def get_report(interview_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
-    session = _session(interview_id)
+async def get_report(
+    interview_id: str,
+    force: bool = Query(default=False),
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    session = await _owned_session(interview_id, user)
     async with store.get_session_lock(interview_id):
         if not session.turns:
             raise HTTPException(409, "Complete at least one interview turn first")
         if not force and session.status == "completed" and session.report is not None:
             return session.report.model_dump(mode="json")
         report = await generate_assessment_report(session)
-        await store.save_session(session)
+        await store.save_session(session, user_id=session.user_id)
         return report.model_dump(mode="json")
 
 
 @app.websocket("/api/interviews/{interview_id}/events")
 async def interview_events(websocket: WebSocket, interview_id: str) -> None:
-    if not store.get_session(interview_id):
+    try:
+        user = authenticate_websocket(websocket)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
+    session = await store.aget_session(interview_id)
+    if not session or not _can_access(session.user_id, user):
         await websocket.close(code=4404)
         return
     await websocket.accept()
@@ -373,7 +428,10 @@ async def voice_status() -> dict[str, Any]:
 
 
 @app.post("/api/voice/config")
-async def voice_config(body: VoiceConfig) -> dict[str, Any]:
+async def voice_config(
+    body: VoiceConfig,
+    _admin: AuthenticatedUser = Depends(require_admin),
+) -> dict[str, Any]:
     if body.http_url:
         settings.voice_gateway_http_url = body.http_url
     if body.ws_url:
@@ -387,7 +445,9 @@ async def voice_config(body: VoiceConfig) -> dict[str, Any]:
 
 
 @app.post("/api/voice/provision-key")
-async def provision_voice_key() -> dict[str, Any]:
+async def provision_voice_key(
+    _admin: AuthenticatedUser = Depends(require_admin),
+) -> dict[str, Any]:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.post(
@@ -408,8 +468,11 @@ async def provision_voice_key() -> dict[str, Any]:
 
 
 @app.post("/api/voice/sessions")
-async def create_voice_session(body: CreateVoiceSession) -> dict[str, Any]:
-    session = _session(body.interview_id)
+async def create_voice_session(
+    body: CreateVoiceSession,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    session = await _owned_session(body.interview_id, user)
     try:
         response = await gateway_proxy(
             "POST",
@@ -433,7 +496,14 @@ async def create_voice_session(body: CreateVoiceSession) -> dict[str, Any]:
 
 
 @app.post("/api/voice/offer")
-async def voice_offer(body: VoiceOffer) -> Any:
+async def voice_offer(
+    body: VoiceOffer,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> Any:
+    if body.session_id:
+        bound = await store.aget_by_gateway_session(body.session_id)
+        if bound and not _can_access(bound.user_id, user):
+            raise HTTPException(404, "Interview session not found")
     payload = body.model_dump(exclude_none=True)
     token = str(payload.pop("session_token", ""))
     try:
@@ -451,7 +521,11 @@ async def voice_offer(body: VoiceOffer) -> Any:
 async def delete_voice_session(
     gateway_session_id: str,
     session_token: str = Query(..., min_length=1),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
+    bound = await store.aget_by_gateway_session(gateway_session_id)
+    if bound and not _can_access(bound.user_id, user):
+        raise HTTPException(404, "Interview session not found")
     try:
         response = await gateway_proxy("DELETE", f"/api/sessions/{gateway_session_id}", token=session_token)
         if response.is_error:

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import {
   ArrowDown,
   ArrowLeft,
@@ -11,6 +12,7 @@ import {
   FileText,
   Headphones,
   LoaderCircle,
+  LogOut,
   Mic,
   Play,
   RefreshCw,
@@ -24,8 +26,10 @@ import {
   X,
 } from 'lucide-react'
 import { Orb } from '@/components/ui/thinking-orbs'
+import { isSupabaseConfigured, supabase } from './lib/supabase'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+let authAccessToken: string | null = null
 
 type Profile = {
   id: string
@@ -95,7 +99,11 @@ type VoiceState = 'idle' | 'connecting' | 'live' | 'error'
 type WsState = 'connected' | 'reconnecting' | 'disconnected'
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API}${path}`, init)
+  const headers = new Headers(init.headers)
+  if (authAccessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${authAccessToken}`)
+  }
+  const response = await fetch(`${API}${path}`, { ...init, headers })
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
     try {
@@ -118,6 +126,15 @@ function cx(...v: (string | false | undefined)[]) {
 }
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured)
+  const [authSession, setAuthSession] = useState<Session | null>(null)
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const [authNotice, setAuthNotice] = useState('')
+
   const [view, setView] = useState<'setup' | 'interview' | 'report'>('setup')
   const [role, setRole] = useState(() => localStorage.getItem('interview-role') || 'Software Engineer')
   const [roleLevel, setRoleLevel] = useState<'intern' | 'junior' | 'mid' | 'senior' | 'staff'>(
@@ -190,6 +207,33 @@ export default function App() {
     setVoiceMessage('Voice session ended')
   }, [])
 
+  // Sync Supabase auth session when configured
+  useEffect(() => {
+    if (!supabase) {
+      authAccessToken = null
+      setAuthReady(true)
+      return
+    }
+    let active = true
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return
+      authAccessToken = data.session?.access_token ?? null
+      setAuthSession(data.session ?? null)
+      setAuthReady(true)
+    })
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      authAccessToken = nextSession?.access_token ?? null
+      setAuthSession(nextSession ?? null)
+      setAuthReady(true)
+    })
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
   // Poll voice status on mount and every 15s when tab is visible
   useEffect(() => {
     refreshVoiceStatus()
@@ -232,6 +276,7 @@ export default function App() {
 
   // Restore saved interview session on mount
   useEffect(() => {
+    if (!authReady || (isSupabaseConfigured && !authSession)) return
     const savedInterviewId = localStorage.getItem('interview-session-id')
     if (!savedInterviewId) return
     api<Interview>(`/api/interviews/${savedInterviewId}`)
@@ -241,7 +286,7 @@ export default function App() {
         setView(next.status === 'completed' ? 'report' : 'interview')
       })
       .catch(() => localStorage.removeItem('interview-session-id'))
-  }, [])
+  }, [authReady, authSession])
 
   useEffect(() => {
     if (interview?.id && interview.status !== 'completed') {
@@ -291,7 +336,9 @@ export default function App() {
 
     const connect = () => {
       if (closed) return
-      const socket = new WebSocket(`${API.replace(/^http/, 'ws')}/api/interviews/${interviewId}/events`)
+      const wsBase = `${API.replace(/^http/, 'ws')}/api/interviews/${interviewId}/events`
+      const wsUrl = authAccessToken ? `${wsBase}?token=${encodeURIComponent(authAccessToken)}` : wsBase
+      const socket = new WebSocket(wsUrl)
       ws = socket
 
       socket.onopen = () => {
@@ -386,7 +433,7 @@ export default function App() {
           pingTimer = undefined
         }
         if (closed) return
-        if (event.code === 4404) {
+        if (event.code === 4401 || event.code === 4404) {
           setWsState('disconnected')
           return
         }
@@ -411,7 +458,7 @@ export default function App() {
       if (pingTimer) window.clearInterval(pingTimer)
       if (ws) ws.close()
     }
-  }, [interview?.id, stopVoice])
+  }, [interview?.id, stopVoice, authSession?.access_token])
 
   useEffect(
     () => () => {
@@ -676,10 +723,198 @@ export default function App() {
     }
   }
 
+  async function handleAuthSubmit(e: FormEvent) {
+    e.preventDefault()
+    if (!supabase) return
+    setAuthBusy(true)
+    setAuthError('')
+    setAuthNotice('')
+    try {
+      if (authMode === 'signin') {
+        const { error: signInError } = await supabase.auth.signInWithPassword({
+          email: authEmail.trim(),
+          password: authPassword,
+        })
+        if (signInError) throw signInError
+      } else {
+        const { data, error: signUpError } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword,
+        })
+        if (signUpError) throw signUpError
+        if (!data.session) {
+          setAuthNotice('Check your email for a confirmation link to finish creating your account.')
+        }
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Authentication failed')
+    } finally {
+      setAuthBusy(false)
+    }
+  }
+
+  async function handleGoogleAuth() {
+    if (!supabase) return
+    setAuthBusy(true)
+    setAuthError('')
+    setAuthNotice('')
+    try {
+      const { error: oauthError } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo: window.location.origin },
+      })
+      if (oauthError) throw oauthError
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed')
+      setAuthBusy(false)
+    }
+  }
+
+  async function handleSignOut() {
+    await stopVoice()
+    localStorage.removeItem('interview-session-id')
+    completedRef.current = false
+    setInterview(null)
+    setProfile(null)
+    setAnswer('')
+    setPendingAnswer('')
+    setAssistantLive('')
+    setPartial('')
+    setError('')
+    setView('setup')
+    if (supabase) {
+      await supabase.auth.signOut()
+    }
+    authAccessToken = null
+    setAuthSession(null)
+  }
+
   const activeRound = interview?.rounds[interview.current_round_index]
   const candidateTurnCount = interview?.turns.filter((t) => t.speaker === 'candidate').length || 0
   const allTurns = interview?.turns || []
   const liveVoices = voiceStatus?.registered
+
+  if (isSupabaseConfigured && !authReady) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card auth-loading">
+          <LoaderCircle size={22} className="spin" />
+          <span>Checking session…</span>
+        </div>
+      </div>
+    )
+  }
+
+  if (isSupabaseConfigured && !authSession) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card">
+          <div className="auth-brand">
+            <span className="brand-mark auth-brand-mark" aria-hidden="true">
+              <AudioLines size={21} />
+            </span>
+            <div>
+              <h1>Interview Studio</h1>
+              <p>Sign in to practice interviews and save your assessment reports.</p>
+            </div>
+          </div>
+
+          <div className="auth-tabs" role="tablist" aria-label="Authentication mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === 'signin'}
+              className={cx('auth-tab', authMode === 'signin' && 'active')}
+              onClick={() => {
+                setAuthMode('signin')
+                setAuthError('')
+                setAuthNotice('')
+              }}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === 'signup'}
+              className={cx('auth-tab', authMode === 'signup' && 'active')}
+              onClick={() => {
+                setAuthMode('signup')
+                setAuthError('')
+                setAuthNotice('')
+              }}
+            >
+              Sign up
+            </button>
+          </div>
+
+          {authError && (
+            <div className="auth-banner auth-banner-error" role="alert">
+              {authError}
+            </div>
+          )}
+          {authNotice && (
+            <div className="auth-banner auth-banner-info" role="status">
+              {authNotice}
+            </div>
+          )}
+
+          <form className="auth-form" onSubmit={handleAuthSubmit}>
+            <label className="field-label" htmlFor="auth-email">
+              Email
+            </label>
+            <input
+              id="auth-email"
+              type="email"
+              className="text-field"
+              autoComplete="email"
+              required
+              placeholder="you@company.com"
+              value={authEmail}
+              onChange={(e) => setAuthEmail(e.target.value)}
+            />
+
+            <label className="field-label field-label-gap" htmlFor="auth-password">
+              Password
+            </label>
+            <input
+              id="auth-password"
+              type="password"
+              className="text-field"
+              autoComplete={authMode === 'signin' ? 'current-password' : 'new-password'}
+              required
+              minLength={6}
+              placeholder="••••••••"
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+            />
+
+            <button
+              type="submit"
+              className="button button-primary auth-submit"
+              disabled={authBusy}
+            >
+              {authBusy ? <LoaderCircle size={16} className="spin" /> : null}
+              {authMode === 'signin' ? 'Sign in' : 'Create account'}
+            </button>
+          </form>
+
+          <div className="divider-label">
+            <span>or</span>
+          </div>
+
+          <button
+            type="button"
+            className="button button-quiet auth-google-btn"
+            disabled={authBusy}
+            onClick={handleGoogleAuth}
+          >
+            Continue with Google
+          </button>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -723,8 +958,18 @@ export default function App() {
         <button className="rail-item" title="Help" aria-label="Open help" onClick={() => setShowHelp((v) => !v)}>
           <CircleHelp size={19} />
         </button>
+        {isSupabaseConfigured && authSession && (
+          <button
+            className="rail-item"
+            title={`Sign out (${authSession.user.email || 'Account'})`}
+            aria-label="Sign out"
+            onClick={handleSignOut}
+          >
+            <LogOut size={18} />
+          </button>
+        )}
         <div className="avatar-small" aria-hidden="true">
-          {profile?.candidate_name?.[0] || 'Y'}
+          {profile?.candidate_name?.[0] || authSession?.user?.email?.[0]?.toUpperCase() || 'Y'}
         </div>
       </aside>
 

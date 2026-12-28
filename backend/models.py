@@ -74,6 +74,7 @@ class JDAlignment(BaseModel):
 
 class CandidateProfile(BaseModel):
     id: str
+    user_id: str = "dev-local"
     candidate_name: str = "Candidate"
     headline: str = ""
     summary: str = ""
@@ -211,6 +212,7 @@ class AssessmentReport(BaseModel):
 
 class InterviewSession(BaseModel):
     id: str
+    user_id: str = "dev-local"
     profile_id: str
     profile: CandidateProfile
     status: Literal["ready", "in_progress", "completed"] = "ready"

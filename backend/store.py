@@ -481,8 +481,10 @@ class InterviewStore:
                 if sanitize_profile_projects(profile):
                     row.payload = profile.model_dump_json()
                     dirty = True
+                owner_id = row.user_id or profile.user_id or "dev-local"
+                profile.user_id = owner_id
                 self._profiles[profile.id] = profile
-                self._profile_owners[profile.id] = row.user_id or "dev-local"
+                self._profile_owners[profile.id] = owner_id
 
             interview_rows = (
                 await db.execute(
@@ -504,8 +506,10 @@ class InterviewStore:
                     ).strip()
                     row.payload = session.model_dump_json()
                     dirty = True
+                owner_id = row.user_id or session.user_id or "dev-local"
+                session.user_id = owner_id
                 self._sessions[session.id] = session
-                self._session_owners[session.id] = row.user_id or "dev-local"
+                self._session_owners[session.id] = owner_id
                 if session.gateway_session_id:
                     self._gateway_map[session.gateway_session_id] = session.id
 
@@ -542,6 +546,7 @@ class InterviewStore:
         await self._ensure_engine()
         assert self._session_factory is not None
         effective_user_id = self._profile_user_id(profile, user_id=user_id)
+        profile.user_id = effective_user_id
         async with self._session_factory() as db:
             await db.merge(
                 ProfileRow(
@@ -574,8 +579,10 @@ class InterviewStore:
             except Exception as exc:
                 logger.warning("Corrupted profile row id=%s: %s", profile_id, exc)
                 return None
+            owner_id = row.user_id or profile.user_id or "dev-local"
+            profile.user_id = owner_id
             self._profiles[profile.id] = profile
-            self._profile_owners[profile.id] = row.user_id or "dev-local"
+            self._profile_owners[profile.id] = owner_id
             return profile
 
     def list_profiles(self, user_id: str | None = None) -> list[CandidateProfile]:
@@ -584,8 +591,7 @@ class InterviewStore:
             profiles = [
                 p
                 for p in profiles
-                if (getattr(p, "user_id", None) or self._profile_owners.get(p.id, "dev-local"))
-                == user_id
+                if (self._profile_owners.get(p.id) or p.user_id or "dev-local") == user_id
             ]
         return sorted(profiles, key=lambda p: p.created_at, reverse=True)
 
@@ -596,6 +602,7 @@ class InterviewStore:
         assert self._session_factory is not None
         session.updated_at = utc_now_iso()
         effective_user_id = self._session_user_id(session, user_id=user_id)
+        session.user_id = effective_user_id
         async with self._session_factory() as db:
             await db.merge(
                 InterviewRow(
@@ -631,8 +638,10 @@ class InterviewStore:
             except Exception as exc:
                 logger.warning("Corrupted interview row id=%s: %s", interview_id, exc)
                 return None
+            owner_id = row.user_id or session.user_id or "dev-local"
+            session.user_id = owner_id
             self._sessions[session.id] = session
-            self._session_owners[session.id] = row.user_id or "dev-local"
+            self._session_owners[session.id] = owner_id
             if session.gateway_session_id:
                 self._gateway_map[session.gateway_session_id] = session.id
             return session
@@ -668,8 +677,10 @@ class InterviewStore:
                     exc,
                 )
                 return None
+            owner_id = row.user_id or session.user_id or "dev-local"
+            session.user_id = owner_id
             self._sessions[session.id] = session
-            self._session_owners[session.id] = row.user_id or "dev-local"
+            self._session_owners[session.id] = owner_id
             if session.gateway_session_id:
                 self._gateway_map[session.gateway_session_id] = session.id
             return session
@@ -691,8 +702,7 @@ class InterviewStore:
             sessions = [
                 s
                 for s in sessions
-                if (getattr(s, "user_id", None) or self._session_owners.get(s.id, "dev-local"))
-                == user_id
+                if (self._session_owners.get(s.id) or s.user_id or "dev-local") == user_id
             ]
         return sorted(sessions, key=lambda s: s.updated_at, reverse=True)
 
